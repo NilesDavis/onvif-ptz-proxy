@@ -55,7 +55,7 @@ class SdkClient:
     aggressive Verbindungslimit der OEM-Firmware.
     """
 
-    def __init__(self, host, port=8000, session=None, min_interval=0.4, heartbeat=5.0):
+    def __init__(self, host, port=8000, session=None, min_interval=1.0, heartbeat=5.0):
         self.host = host
         self.port = port
         self.session = session or int.from_bytes(os.urandom(4), "big") | 0x01000000
@@ -786,7 +786,10 @@ def main():
     ap.add_argument("--listen", default="0.0.0.0", help="Listen-Adresse")
     ap.add_argument("--port", type=int, default=8002, help="Listen-Port")
     ap.add_argument("--advertise", default=None, help="Adresse, die im ONVIF-XAddr steht")
-    ap.add_argument("--session", default=None, help="Session-ID (hex)")
+    ap.add_argument("--min-interval", type=float, default=1.0,
+                    help="Mindestabstand zwischen Befehlen in Sekunden (Default 1.0)")
+    ap.add_argument("--heartbeat", type=float, default=5.0,
+                    help="Keepalive-Intervall in Sekunden (Default 5.0)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -795,8 +798,7 @@ def main():
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
-    session = int(args.session, 16) if args.session else None
-    sdk = SdkClient(args.cam, 8000, session)
+    sdk = SdkClient(args.cam, 8000, None, args.min_interval, args.heartbeat)
     if not sdk.login():
         LOG.error("Login fehlgeschlagen - Proxy startet trotzdem, Befehle schlagen fehl")
 
