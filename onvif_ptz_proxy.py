@@ -55,7 +55,7 @@ class SdkClient:
     aggressive Verbindungslimit der OEM-Firmware.
     """
 
-    def __init__(self, host, port=8000, session=None):
+    def __init__(self, host, port=8000, session=None, min_interval=0.4, heartbeat=15.0):
         self.host = host
         self.port = port
         self.session = session or int.from_bytes(os.urandom(4), "big") | 0x01000000
@@ -63,6 +63,31 @@ class SdkClient:
         self._lock = threading.Lock()
         self._sock = None
         self._buffer = b""
+        self._min_interval = min_interval
+        self._last_send = 0.0
+        self._busy = 0
+        self._heartbeat = heartbeat
+        self._hb_stop = threading.Event()
+        self._hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        self._hb_thread.start()
+
+    # -- Heartbeat -------------------------------------------------------
+    def _heartbeat_loop(self):
+        """Haelt die Session offen: schickt bei Inaktivitaet ein neutrales Paket."""
+        while not self._hb_stop.is_set():
+            if self._hb_stop.wait(self._heartbeat):
+                break
+            with self._lock:
+                if self._busy or self._sock is None:
+                    continue
+                try:
+                    LOG.debug("Heartbeat")
+                    self._send_raw(self.ptz_packet(0), timeout=4.0)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.debug("Heartbeat fehlgeschlagen: %s", exc)
+
+    def stop_heartbeat(self):
+        self._hb_stop.set()
 
     # -- Verbindung ------------------------------------------------------
     def _connect(self, timeout=6.0):
@@ -124,12 +149,21 @@ class SdkClient:
 
     def _send(self, payload, expect_reply=True, timeout=6.0, _retry=True):
         with self._lock:
-            reply = self._send_raw(payload, expect_reply, timeout)
-            if reply is None and _retry:
-                LOG.info("Versuche erneuten Login ...")
-                if self._login_unlocked():
-                    reply = self._send_raw(payload, expect_reply, timeout)
-            return reply
+            # Rate-Limiting: Mindestabstand zwischen Befehlen
+            delta = time.monotonic() - self._last_send
+            if delta < self._min_interval:
+                time.sleep(self._min_interval - delta)
+            self._busy += 1
+            try:
+                reply = self._send_raw(payload, expect_reply, timeout)
+                if reply is None and _retry:
+                    LOG.info("Versuche erneuten Login ...")
+                    if self._login_unlocked():
+                        reply = self._send_raw(payload, expect_reply, timeout)
+                self._last_send = time.monotonic()
+                return reply
+            finally:
+                self._busy -= 1
 
     def _next_seq(self):
         self.seq = (self.seq + 1) & 0xFFFFFFFF
