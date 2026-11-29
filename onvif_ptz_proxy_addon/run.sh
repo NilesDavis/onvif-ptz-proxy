@@ -10,6 +10,7 @@ HB=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('heartbeat', 
 TIMEOUT=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('timeout', 4.0))")
 SPATH=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('stream_path', '/Streaming/Channels/101'))")
 LEVEL=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('log_level', 'info'))")
+RETRY=$(python3 -c "import json;print(str(json.load(open('$OPTIONS')).get('retry', True)).lower())")
 
 ADV=$(hostname -i 2>/dev/null | awk '{print $1}')
 [ -z "$ADV" ] && ADV="0.0.0.0"
@@ -25,4 +26,5 @@ exec python3 /app/onvif_ptz_proxy.py \
     --heartbeat "$HB" \
     --timeout "$TIMEOUT" \
     --stream-path "$SPATH" \
-    --log-level "$LEVEL"
+    --log-level "$LEVEL" \
+    --retry "$RETRY"

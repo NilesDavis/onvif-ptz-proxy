@@ -55,7 +55,7 @@ class SdkClient:
     aggressive Verbindungslimit der OEM-Firmware.
     """
 
-    def __init__(self, host, port=8000, session=None, min_interval=1.0, heartbeat=5.0, timeout=4.0):
+    def __init__(self, host, port=8000, session=None, min_interval=1.0, heartbeat=5.0, timeout=4.0, retry=True):
         self.host = host
         self.port = port
         self.session = session or int.from_bytes(os.urandom(4), "big") | 0x01000000
@@ -64,6 +64,7 @@ class SdkClient:
         self._sock = None
         self._buffer = b""
         self._timeout = timeout
+        self._retry_enabled = retry
         self._min_interval = min_interval
         self._last_send = 0.0
         self._busy = 0
@@ -168,7 +169,7 @@ class SdkClient:
             self._busy += 1
             try:
                 reply = self._send_raw(payload, expect_reply, timeout)
-                if reply is None and _retry:
+                if reply is None and _retry and self._retry_enabled:
                     LOG.info("Versuche erneuten Login ...")
                     if self._login_unlocked():
                         reply = self._send_raw(payload, expect_reply, timeout)
@@ -796,6 +797,8 @@ def main():
                     help="Keepalive-Intervall in Sekunden (Default 5.0)")
     ap.add_argument("--timeout", type=float, default=4.0,
                     help="Kamera-I/O-Timeout in Sekunden (Default 4.0)")
+    ap.add_argument("--retry", type=lambda v: str(v).lower() not in ("0", "false", "no", "off"),
+                    default=True, help="Bei Fehler einen Reconnect versuchen (Default true)")
     ap.add_argument("--stream-path", default=STREAM_PATH,
                     help="RTSP-Pfad (Default %s)" % STREAM_PATH)
     ap.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"],
@@ -809,7 +812,7 @@ def main():
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
-    sdk = SdkClient(args.cam, 8000, None, args.min_interval, args.heartbeat, args.timeout)
+    sdk = SdkClient(args.cam, 8000, None, args.min_interval, args.heartbeat, args.timeout, args.retry)
     if not sdk.login():
         LOG.error("Login fehlgeschlagen - Proxy startet trotzdem, Befehle schlagen fehl")
 
