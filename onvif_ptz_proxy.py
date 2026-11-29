@@ -66,6 +66,8 @@ class SdkClient:
         self._min_interval = min_interval
         self._last_send = 0.0
         self._busy = 0
+        self._cmd_count = 0
+        self._refresh_after = 4
         self._heartbeat = heartbeat
         self._hb_stop = threading.Event()
         self._hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
@@ -149,6 +151,13 @@ class SdkClient:
 
     def _send(self, payload, expect_reply=True, timeout=6.0, _retry=True):
         with self._lock:
+            # Session-Refresh: das Kamera-Kontingent ist offenbar pro Session begrenzt
+            if self._cmd_count >= self._refresh_after:
+                LOG.info("Session-Refresh nach %d Befehlen", self._cmd_count)
+                self._close()
+                self.session = int.from_bytes(os.urandom(4), "big") | 0x01000000
+                self._login_unlocked()
+                self._cmd_count = 0
             # Rate-Limiting: Mindestabstand zwischen Befehlen
             delta = time.monotonic() - self._last_send
             if delta < self._min_interval:
@@ -161,6 +170,7 @@ class SdkClient:
                     if self._login_unlocked():
                         reply = self._send_raw(payload, expect_reply, timeout)
                 self._last_send = time.monotonic()
+                self._cmd_count += 1
                 return reply
             finally:
                 self._busy -= 1
