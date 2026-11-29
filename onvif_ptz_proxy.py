@@ -158,13 +158,6 @@ class SdkClient:
 
     def _send(self, payload, expect_reply=True, timeout=6.0, _retry=True):
         with self._lock:
-            # Session-Refresh: das Kamera-Kontingent ist offenbar pro Session begrenzt
-            if self._cmd_count >= self._refresh_after:
-                LOG.info("Session-Refresh nach %d Befehlen", self._cmd_count)
-                self._close()
-                self.session = int.from_bytes(os.urandom(4), "big") | 0x01000000
-                self._login_unlocked()
-                self._cmd_count = 0
             # Rate-Limiting: Mindestabstand zwischen Befehlen
             delta = time.monotonic() - self._last_send
             if delta < self._min_interval:
@@ -177,7 +170,6 @@ class SdkClient:
                     if self._login_unlocked():
                         reply = self._send_raw(payload, expect_reply, timeout)
                 self._last_send = time.monotonic()
-                self._cmd_count += 1
                 return reply
             finally:
                 self._busy -= 1
@@ -236,9 +228,10 @@ class SdkClient:
         time.sleep(max(0.0, duration))
         self.ptz_stop(command)
 
-    def preset_packet(self, number):
+    def preset_packet(self, number, preset_cmd=39):
+        """Preset-Paket: preset_cmd 39 = GOTO, 8 = SET, 9 = CLEAR."""
         body = struct.pack(
-            ">IIIIIII", self.session, 0x00010001, 0, 0, 1, number, CMD_PRESET
+            ">IIIIIII", self.session, 0x00010001, 0, 0, 1, preset_cmd, number
         )
         pkt = struct.pack(">II", 8 + 4 + len(body), MAGIC)
         pkt += struct.pack(">I", self._next_seq())
@@ -246,7 +239,13 @@ class SdkClient:
         return pkt
 
     def goto_preset(self, number):
-        return self._send(self.preset_packet(number))
+        return self._send(self.preset_packet(number, 39))
+
+    def set_preset(self, number):
+        return self._send(self.preset_packet(number, 8))
+
+    def clear_preset(self, number):
+        return self._send(self.preset_packet(number, 9))
 
     def close(self):
         with self._lock:
@@ -275,7 +274,7 @@ ENVELOPE = (
 
 PRESETS = [
     {"token": str(i), "name": "Preset %d" % i, "pan": 0.0, "tilt": 0.0, "zoom": 0.0}
-    for i in range(1, 9)
+    for i in range(1, 203)
 ]
 
 
@@ -327,33 +326,44 @@ class State:
         self._stop_timer = None
 
     def move(self, pan, tilt, zoom, duration):
-        """ContinuousMove: Richtung -> SDK-Befehl, Dauer -> Strecke."""
+        """ContinuousMove: Start synchron (echte Fehlererkennung), Stop im Hintergrund."""
         with self.lock:
             self.moving = True
             self.pan = pan
             self.tilt = tilt
             self.zoom = zoom
         duration = max(0.05, min(duration, 30.0))
-        threads = []
+        cmds = []
         if abs(pan) > 0.01:
-            cmd = PAN_RIGHT if pan > 0 else PAN_LEFT
-            threads.append(threading.Thread(target=self.sdk.ptz_move, args=(cmd, duration)))
+            cmds.append(PAN_RIGHT if pan > 0 else PAN_LEFT)
         if abs(tilt) > 0.01:
-            cmd = TILT_UP if tilt > 0 else TILT_DOWN
-            threads.append(threading.Thread(target=self.sdk.ptz_move, args=(cmd, duration)))
+            cmds.append(TILT_UP if tilt > 0 else TILT_DOWN)
         if abs(zoom) > 0.01:
-            cmd = ZOOM_IN if zoom > 0 else ZOOM_OUT
-            threads.append(threading.Thread(target=self.sdk.ptz_move, args=(cmd, duration)))
-        for t in threads:
-            t.daemon = True
-            t.start()
-        if not threads:
+            cmds.append(ZOOM_IN if zoom > 0 else ZOOM_OUT)
+        if not cmds:
             with self.lock:
                 self.moving = False
-            return
-        self._stop_timer = threading.Timer(duration + 0.3, self._done)
+            return True
+        # Start synchron: nur so kann ein Kamera-Fehler gemeldet werden
+        started = False
+        for cmd in cmds:
+            if self.sdk.ptz_start(cmd):
+                started = True
+        if not started:
+            with self.lock:
+                self.moving = False
+            return False
+
+        def stopper():
+            time.sleep(duration)
+            for cmd in cmds:
+                self.sdk.ptz_stop(cmd)
+            self._done()
+
+        self._stop_timer = threading.Thread(target=stopper)
         self._stop_timer.daemon = True
         self._stop_timer.start()
+        return True
 
     def _done(self):
         with self.lock:
@@ -373,12 +383,24 @@ class State:
             p = self.presets.get(str(token))
         if not p:
             return False
-        self.sdk.goto_preset(int(p["token"]))
+        ok = self.sdk.goto_preset(int(p["token"]))
+        if not ok:
+            return False
         with self.lock:
             self.pan = p["pan"]
             self.tilt = p["tilt"]
             self.zoom = p["zoom"]
         return True
+
+    def set_preset(self, token):
+        with self.lock:
+            if token is None:
+                token = str(max(int(k) for k in self.presets) + 1)
+            self.presets[str(token)] = {
+                "token": str(token), "name": "Preset %s" % token,
+                "pan": self.pan, "tilt": self.tilt, "zoom": self.zoom,
+            }
+        return self.sdk.set_preset(int(token))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -699,7 +721,12 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 duration = float(m.group(1))
         LOG.info("ContinuousMove pan=%.2f tilt=%.2f zoom=%.2f dauer=%.1fs", pan, tilt, zoom, duration)
-        state.move(pan, tilt, zoom, duration)
+        ok = state.move(pan, tilt, zoom, duration)
+        if not ok:
+            # Kamera nicht erreichbar -> echten Fehler an den ONVIF-Client melden
+            LOG.error("ContinuousMove konnte nicht an die Kamera gesendet werden")
+            self._fault("Camera unreachable", 503)
+            return
         self._reply(envelope("<tptz:ContinuousMoveResponse/>"))
 
     def _goto_preset(self, body, state):
@@ -720,9 +747,16 @@ class Handler(BaseHTTPRequestHandler):
     def _set_preset(self, body, state):
         token = tag(body, "PresetToken")
         name = tag(body, "Name") or "Preset"
-        if not token:
-            token = str(max(int(k) for k in state.presets) + 1)
-        state.presets[str(token)] = {"token": str(token), "name": name, "pan": 0.0, "tilt": 0.0, "zoom": 0.0}
+        ok = state.set_preset(token)
+        if not ok:
+            self._fault("Preset konnte nicht gesetzt werden", 503)
+            return
+        if token is None:
+            token = max(state.presets, key=lambda k: int(k))
+        if name:
+            with state.lock:
+                if str(token) in state.presets:
+                    state.presets[str(token)]["name"] = name
         body_out = '<tptz:SetPresetResponse><tptz:PresetToken>%s</tptz:PresetToken></tptz:SetPresetResponse>' % token
         self._reply(envelope(body_out))
 
