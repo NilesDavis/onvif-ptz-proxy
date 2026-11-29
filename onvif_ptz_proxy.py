@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+"""
+ONVIF-PTZ-Proxy fuer die Anjoy/Hikvision-OEM-Kamera (MC800S_AF).
+
+Der Proxy gibt sich als ONVIF-PTZ-Geraet aus und uebersetzt die
+ONVIF-Kommandos in das proprietäre SDK-Protokoll auf Port 8000.
+
+Unterstuetzt:
+  ContinuousMove, Stop, GotoPreset, GetPresets, GetStatus,
+  GetConfigurationOptions, GetConfigurations, GetNodes,
+  GetCapabilities, GetServices, GetSystemDateAndTime,
+  GetProfiles, GetStreamUri, GetVideoSources, GetSnapshotUri
+
+Nur Standardbibliothek. Start:
+  python3 onvif_ptz_proxy.py --cam <KAMERA-IP> --listen 0.0.0.0 --port 8002
+"""
+
+import argparse
+import json
+import logging
+import os
+import re
+import socket
+import struct
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LOG = logging.getLogger("onvif-ptz-proxy")
+
+# ---------------------------------------------------------------------------
+# SDK-Client (proprietaeres Protokoll, Port 8000)
+# ---------------------------------------------------------------------------
+
+MAGIC = 0x5A000000
+CMD_PTZ = 6
+CMD_PRESET = 0x00030200
+
+# ONVIF -> SDK Befehlscodes
+PAN_LEFT, PAN_RIGHT = 23, 24
+TILT_UP, TILT_DOWN = 21, 22
+ZOOM_IN, ZOOM_OUT = 11, 12
+FOCUS_NEAR, FOCUS_FAR = 13, 14
+IRIS_OPEN, IRIS_CLOSE = 15, 16
+
+
+class SdkClient:
+    """Verbindung zur Kamera auf Port 8000."""
+
+    def __init__(self, host, port=8000, session=None):
+        self.host = host
+        self.port = port
+        self.session = session or int.from_bytes(os.urandom(4), "big") | 0x01000000
+        self.seq = 0x10000000
+        self._lock = threading.Lock()
+
+    # -- Basis ------------------------------------------------------------
+    def _send_raw(self, payload, expect_reply=True, timeout=6.0):
+        """Sendet ohne Lock (darf nur aus bereits gesperrtem Kontext aufgerufen werden)."""
+        try:
+            s = socket.create_connection((self.host, self.port), timeout=timeout)
+        except OSError as exc:
+            LOG.warning("Verbindung zu %s:%s fehlgeschlagen: %s", self.host, self.port, exc)
+            return None
+        try:
+            s.sendall(payload)
+            if not expect_reply:
+                return b""
+            s.settimeout(timeout)
+            try:
+                return s.recv(2048)
+            except socket.timeout:
+                return b""
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def _send(self, payload, expect_reply=True, timeout=6.0, _retry=True):
+        with self._lock:
+            reply = self._send_raw(payload, expect_reply, timeout)
+            if reply is None and _retry:
+                LOG.info("Versuche erneuten Login ...")
+                if self._login_unlocked():
+                    reply = self._send_raw(payload, expect_reply, timeout)
+            return reply
+
+    def _next_seq(self):
+        self.seq = (self.seq + 1) & 0xFFFFFFFF
+        return self.seq
+
+    # -- Login ------------------------------------------------------------
+    def login(self):
+        with self._lock:
+            return self._login_unlocked()
+
+    def _login_unlocked(self):
+        """RSA-Login; die Kamera akzeptiert jede Session-ID."""
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives import serialization
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+        pub = key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.PKCS1
+        )
+        user = b"admin" + b"\x00" * 43
+        body = struct.pack(">III", 0x00010000, 0x05013D4B, 0x00000001)
+        body += struct.pack(">III", self.session, 0x00000000, 0x0000EF00)
+        body += user + pub
+        pkt = struct.pack(">II", 8 + 4 + len(body), MAGIC)
+        pkt += struct.pack(">I", 0x00000000) + body
+        reply = self._send_raw(pkt)
+        if reply and b"MC800S" in reply:
+            LOG.info("Login ok, Session 0x%08x", self.session)
+            return True
+        LOG.error("Login fehlgeschlagen: %s", reply.hex() if reply else "keine Antwort")
+        return False
+
+    # -- PTZ --------------------------------------------------------------
+    def ptz_packet(self, value, cmd=CMD_PTZ):
+        body = struct.pack(
+            ">IIIIIII", self.session, 0x00010001, 0, 0, 1, value & 0xFFFFFFFF, cmd
+        )
+        pkt = struct.pack(">II", 8 + 4 + len(body), MAGIC)
+        pkt += struct.pack(">I", self._next_seq())
+        pkt += struct.pack(">I", 0x00030203) + body
+        return pkt
+
+    def ptz_start(self, command):
+        return self._send(self.ptz_packet(command))
+
+    def ptz_stop(self, command):
+        """Stop-Code ist immer -(command+1)."""
+        return self._send(self.ptz_packet(-(command + 1)))
+
+    def ptz_move(self, command, duration):
+        """Start, warten, Stop."""
+        self.ptz_start(command)
+        time.sleep(max(0.0, duration))
+        self.ptz_stop(command)
+
+    def preset_packet(self, number):
+        body = struct.pack(
+            ">IIIIIII", self.session, 0x00010001, 0, 0, 1, number, CMD_PRESET
+        )
+        pkt = struct.pack(">II", 8 + 4 + len(body), MAGIC)
+        pkt += struct.pack(">I", self._next_seq())
+        pkt += struct.pack(">I", CMD_PRESET) + body
+        return pkt
+
+    def goto_preset(self, number):
+        return self._send(self.preset_packet(number))
+
+
+# ---------------------------------------------------------------------------
+# ONVIF-SOAP-Server
+# ---------------------------------------------------------------------------
+
+NS_DEV = "http://www.onvif.org/ver10/device/wsdl"
+NS_PTZ = "http://www.onvif.org/ver20/ptz/wsdl"
+NS_MEDIA = "http://www.onvif.org/ver10/media/wsdl"
+NS_TT = "http://www.onvif.org/ver10/schema"
+
+PROFILE_TOKEN = "Profile_1"
+PTZ_TOKEN = "ptz0"
+STREAM_URI = "rtsp://{host}:554/Streaming/Channels/101"
+
+ENVELOPE = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+    'xmlns:tds="{dev}" xmlns:tptz="{ptz}" xmlns:trt="{media}" xmlns:tt="{tt}">'
+    "<s:Body>{body}</s:Body></s:Envelope>"
+)
+
+PRESETS = [
+    {"token": str(i), "name": "Preset %d" % i, "pan": 0.0, "tilt": 0.0, "zoom": 0.0}
+    for i in range(1, 9)
+]
+
+
+def envelope(body):
+    return ENVELOPE.format(dev=NS_DEV, ptz=NS_PTZ, media=NS_MEDIA, tt=NS_TT, body=body)
+
+
+def tag(xml, name):
+    """Grober Tag-Extraktor (ohne Namespace-Praefix), auch fuer selbstschliessende Tags."""
+    m = re.search(
+        r"<(?:\w+:)?%s([^>]*?)(?:/>|>(.*?)</(?:\w+:)?%s>)" % (name, name), xml, re.S
+    )
+    if not m:
+        return None
+    return m.group(2).strip() if m.group(2) is not None else m.group(1)
+
+
+def attr(fragment, name, default=0.0):
+    """Liest ein Attribut (z.B. x="1") aus einem Tag-Fragment."""
+    m = re.search(r'%s\s*=\s*"([^"]*)"' % re.escape(name), fragment or "")
+    if not m:
+        return default
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return default
+
+
+def float_tag(xml, name, default=0.0):
+    v = tag(xml, name)
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+class State:
+    """Gemeinsamer Zustand fuer Status und Presets."""
+
+    def __init__(self, sdk, camera_host):
+        self.sdk = sdk
+        self.camera_host = camera_host
+        self.lock = threading.Lock()
+        self.pan = 0.0
+        self.tilt = 0.0
+        self.zoom = 0.0
+        self.moving = False
+        self.presets = {p["token"]: dict(p) for p in PRESETS}
+        self._stop_timer = None
+
+    def move(self, pan, tilt, zoom, duration):
+        """ContinuousMove: Richtung -> SDK-Befehl, Dauer -> Strecke."""
+        with self.lock:
+            self.moving = True
+            self.pan = pan
+            self.tilt = tilt
+            self.zoom = zoom
+        duration = max(0.05, min(duration, 30.0))
+        threads = []
+        if abs(pan) > 0.01:
+            cmd = PAN_RIGHT if pan > 0 else PAN_LEFT
+            threads.append(threading.Thread(target=self.sdk.ptz_move, args=(cmd, duration)))
+        if abs(tilt) > 0.01:
+            cmd = TILT_UP if tilt > 0 else TILT_DOWN
+            threads.append(threading.Thread(target=self.sdk.ptz_move, args=(cmd, duration)))
+        if abs(zoom) > 0.01:
+            cmd = ZOOM_IN if zoom > 0 else ZOOM_OUT
+            threads.append(threading.Thread(target=self.sdk.ptz_move, args=(cmd, duration)))
+        for t in threads:
+            t.daemon = True
+            t.start()
+        if not threads:
+            with self.lock:
+                self.moving = False
+            return
+        self._stop_timer = threading.Timer(duration + 0.3, self._done)
+        self._stop_timer.daemon = True
+        self._stop_timer.start()
+
+    def _done(self):
+        with self.lock:
+            self.moving = False
+
+    def stop(self):
+        with self.lock:
+            self.moving = False
+            if self._stop_timer:
+                self._stop_timer.cancel()
+                self._stop_timer = None
+        for cmd in (PAN_LEFT, PAN_RIGHT, TILT_UP, TILT_DOWN, ZOOM_IN, ZOOM_OUT):
+            self.sdk.ptz_stop(cmd)
+
+    def goto_preset(self, token):
+        with self.lock:
+            p = self.presets.get(str(token))
+        if not p:
+            return False
+        self.sdk.goto_preset(int(p["token"]))
+        with self.lock:
+            self.pan = p["pan"]
+            self.tilt = p["tilt"]
+            self.zoom = p["zoom"]
+        return True
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "OnvifPtzProxy/1.0"
+
+    # -- HTTP helpers -----------------------------------------------------
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        return self.rfile.read(length).decode("utf-8", "replace") if length else ""
+
+    def _reply(self, body, status=200):
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/soap+xml; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _fault(self, reason, status=400):
+        body = (
+            '<s:Fault><s:Code><s:Value>s:Sender</s:Value></s:Code>'
+            "<s:Reason><s:Text>%s</s:Text></s:Reason></s:Fault>" % reason
+        )
+        self._reply(envelope(body), status)
+
+    def log_message(self, fmt, *args):
+        LOG.debug("%s - %s", self.address_string(), fmt % args)
+
+    # -- dispatch ---------------------------------------------------------
+    def do_GET(self):
+        if self.path.startswith("/healthz"):
+            data = b"ok\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        body = self._read_body()
+        state = self.server.state
+
+        action = None
+        m = re.search(r"<[\w.\-]*:?Body[^>]*>\s*<([\w.\-]+:)?(\w+)", body)
+        if m:
+            action = m.group(2)
+        if not action:
+            m = re.search(r"<([\w.\-]+:)?(\w+)[^>]*>", body)
+            if m:
+                action = m.group(2)
+        LOG.debug("SOAP-Action: %s (%s)", action, self.path)
+
+        try:
+            if action in ("GetSystemDateAndTime", "GetSystemDateAndTimeResponse"):
+                self._system_date()
+            elif action in ("GetCapabilities", "GetServices"):
+                self._capabilities(action)
+            elif action in ("GetProfiles", "GetProfile"):
+                self._profiles()
+            elif action in ("GetVideoSources", "GetVideoSourceConfigurations"):
+                self._video_sources()
+            elif action in ("GetStreamUri", "GetSnapshotUri"):
+                self._stream_uri(action)
+            elif action in ("GetNodes", "GetNode"):
+                self._nodes()
+            elif action in ("GetConfigurations", "GetConfiguration"):
+                self._ptz_configs()
+            elif action in ("GetConfigurationOptions",):
+                self._ptz_options()
+            elif action in ("ContinuousMove",):
+                self._continuous_move(body, state)
+            elif action in ("Stop",):
+                state.stop()
+                self._reply(envelope("<tptz:StopResponse/>"))
+            elif action in ("GotoPreset",):
+                self._goto_preset(body, state)
+            elif action in ("GetPresets",):
+                self._get_presets(state)
+            elif action in ("GetStatus",):
+                self._status(state)
+            elif action in ("SetPreset",):
+                self._set_preset(body, state)
+            elif action in ("GetServiceCapabilities",):
+                self._reply(envelope("<tptz:GetServiceCapabilitiesResponse/>"))
+            elif action in ("GetHostname",):
+                self._reply(envelope("<tds:GetHostnameResponse><tds:HostnameInformation>"
+                                     "<tt:FromDHCP>false</tt:FromDHCP><tt:Name>onvif-ptz-proxy</tt:Name>"
+                                     "</tds:HostnameInformation></tds:GetHostnameResponse>"))
+            elif action in ("GetNetworkInterfaces",):
+                body = (
+                    "<tds:GetNetworkInterfacesResponse>"
+                    '<tds:NetworkInterfaces token="eth0">'
+                    "<tt:Enabled>true</tt:Enabled>"
+                    "<tt:Info><tt:Name>eth0</tt:Name><tt:HwAddress>00:11:22:33:44:55</tt:HwAddress>"
+                    "<tt:MTU>1500</tt:MTU></tt:Info>"
+                    "<tt:Link><tt:AdminSettings><tt:AutoNegotiation>true</tt:AutoNegotiation>"
+                    "<tt:Speed>100</tt:Speed><tt:Duplex>Full</tt:Duplex></tt:AdminSettings>"
+                    "<tt:OperSettings><tt:AutoNegotiation>true</tt:AutoNegotiation>"
+                    "<tt:Speed>100</tt:Speed><tt:Duplex>Full</tt:Duplex></tt:OperSettings>"
+                    "<tt:InterfaceType>6</tt:InterfaceType></tt:Link>"
+                    "<tt:IPv4><tt:Enabled>true</tt:Enabled><tt:Config>"
+                    "<tt:Manual><tt:Address>%s</tt:Address><tt:PrefixLength>24</tt:PrefixLength></tt:Manual>"
+                    "<tt:DHCP>false</tt:DHCP></tt:Config></tt:IPv4>"
+                    "</tds:NetworkInterfaces></tds:GetNetworkInterfacesResponse>"
+                ) % self.server.advertise.split(":")[0]
+                self._reply(envelope(body))
+            elif action in ("GetDeviceInformation",):
+                body = (
+                    "<tds:GetDeviceInformationResponse>"
+                    "<tds:Manufacturer>Anjoy</tds:Manufacturer>"
+                    "<tds:Model>MC800S_AF (ONVIF-PTZ-Proxy)</tds:Model>"
+                    "<tds:FirmwareVersion>V3.0.6.5</tds:FirmwareVersion>"
+                    "<tds:SerialNumber>ONVIF-PTZ-PROXY</tds:SerialNumber>"
+                    "<tds:HardwareId>MC800S</tds:HardwareId>"
+                    "</tds:GetDeviceInformationResponse>"
+                )
+                self._reply(envelope(body))
+            elif action in ("GetScopes",):
+                body = (
+                    "<tds:GetScopesResponse>"
+                    "<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>onvif://www.onvif.org/type/video_encoder</tt:ScopeItem></tds:Scopes>"
+                    "<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>onvif://www.onvif.org/type/ptz</tt:ScopeItem></tds:Scopes>"
+                    "<tds:Scopes><tt:ScopeDef>Configurable</tt:ScopeDef><tt:ScopeItem>onvif://www.onvif.org/name/GartenPTZ</tt:ScopeItem></tds:Scopes>"
+                    "<tds:Scopes><tt:ScopeDef>Configurable</tt:ScopeDef><tt:ScopeItem>onvif://www.onvif.org/location/Ober-Klingen</tt:ScopeItem></tds:Scopes>"
+                    "</tds:GetScopesResponse>"
+                )
+                self._reply(envelope(body))
+            elif action in ("GetWsdlUrl", "GetDiscoveryMode", "GetDNS", "GetNTP",
+                            "GetNetworkProtocols", "GetRelayOutputs", "GetSystemLog",
+                            "GetSystemBackup", "GetSystemSupportInformation", "GetUsers",
+                            "GetRemoteUser", "GetEndpointReference"):
+                self._reply(envelope("<tds:%sResponse/>" % action))
+            else:
+                LOG.info("Unbehandelte Action: %s", action)
+                self._fault("Action not supported: %s" % action)
+        except Exception as exc:  # noqa: BLE001
+            LOG.exception("Fehler bei %s", action)
+            self._fault(str(exc), 500)
+
+    # -- device service ---------------------------------------------------
+    def _system_date(self):
+        now = datetime.now(timezone.utc)
+        body = (
+            "<tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime>"
+            "<tt:DateTimeType>Manual</tt:DateTimeType>"
+            "<tt:DaylightSavings>false</tt:DaylightSavings>"
+            "<tt:UTCDateTime><tt:Time><tt:Hour>%d</tt:Hour><tt:Minute>%d</tt:Minute>"
+            "<tt:Second>%d</tt:Second></tt:Time><tt:Date><tt:Year>%d</tt:Year>"
+            "<tt:Month>%d</tt:Month><tt:Day>%d</tt:Day></tt:Date></tt:UTCDateTime>"
+            "</tds:SystemDateAndTime></tds:GetSystemDateAndTimeResponse>"
+        ) % (now.hour, now.minute, now.second, now.year, now.month, now.day)
+        self._reply(envelope(body))
+
+    def _capabilities(self, action):
+        if action == "GetServices":
+            body = (
+                "<tds:GetServicesResponse>"
+                '<tds:Service><tds:Namespace>%s</tds:Namespace><tds:XAddr>http://%s/onvif/device_service</tds:XAddr><tds:Version><tt:Major>2</tt:Major><tt:Minor>20</tt:Minor></tds:Version></tds:Service>'
+                '<tds:Service><tds:Namespace>%s</tds:Namespace><tds:XAddr>http://%s/onvif/media</tds:XAddr><tds:Version><tt:Major>2</tt:Major><tt:Minor>20</tt:Minor></tds:Version></tds:Service>'
+                '<tds:Service><tds:Namespace>%s</tds:Namespace><tds:XAddr>http://%s/onvif/ptz</tdss:XAddr><tds:Version><tt:Major>2</tt:Major><tt:Minor>20</tt:Minor></tds:Version></tds:Service>'
+                "</tds:GetServicesResponse>"
+            ) % (NS_DEV, self.server.advertise, NS_MEDIA, self.server.advertise,
+                 NS_PTZ, self.server.advertise)
+            body = body.replace("</tdss:XAddr>", "</tds:XAddr>")
+        else:
+            body = (
+                "<tds:GetCapabilitiesResponse><tds:Capabilities>"
+                "<tt:Device><tt:XAddr>http://%s/onvif/device_service</tt:XAddr>"
+                "<tt:Network><tt:IPFilter>false</tt:IPFilter></tt:Network>"
+                "<tt:System><tt:DiscoveryResolve>false</tt:DiscoveryResolve>"
+                "<tt:DiscoveryBye>false</tt:DiscoveryBye><tt:RemoteDiscovery>false</tt:RemoteDiscovery>"
+                "<tt:SystemBackup>false</tt:SystemBackup><tt:SystemLogging>false</tt:SystemLogging>"
+                "<tt:FirmwareUpgrade>false</tt:FirmwareUpgrade></tt:System></tt:Device>"
+                "<tt:Media><tt:XAddr>http://%s/onvif/media</tt:XAddr>"
+                "<tt:StreamingCapabilities><tt:RTPMulticast>false</tt:RTPMulticast>"
+                "<tt:RTP_TCP>true</tt:RTP_TCP><tt:RTP_RTSP_TCP>true</tt:RTP_RTSP_TCP>"
+                "</tt:StreamingCapabilities></tt:Media>"
+                "<tt:PTZ><tt:XAddr>http://%s/onvif/ptz</tt:XAddr>"
+                "</tt:PTZ></tds:Capabilities></tds:GetCapabilitiesResponse>"
+            ) % (self.server.advertise, self.server.advertise, self.server.advertise)
+        self._reply(envelope(body))
+
+    # -- media service ----------------------------------------------------
+    def _profiles(self):
+        body = (
+            "<trt:GetProfilesResponse>"
+            '<trt:Profiles token="%s" fixed="true">'
+            "<tt:Name>MainStream</tt:Name>"
+            "<tt:VideoSourceConfiguration token=\"VideoSourceConfig_1\">"
+            "<tt:Name>VideoSourceConfig_1</tt:Name><tt:UseCount>1</tt:UseCount>"
+            '<tt:SourceToken>VideoSource_1</tt:SourceToken><tt:Bounds x="0" y="0" width="3840" height="2160"/>'
+            "</tt:VideoSourceConfiguration>"
+            "<tt:VideoEncoderConfiguration token=\"VideoEncoderConfig_1\">"
+            "<tt:Name>MainStream</tt:Name><tt:UseCount>1</tt:UseCount>"
+            "<tt:Encoding>H264</tt:Encoding>"
+            "<tt:Resolution><tt:Width>3840</tt:Width><tt:Height>2160</tt:Height></tt:Resolution>"
+            "<tt:Quality>5</tt:Quality>"
+            "<tt:RateControl><tt:FrameRateLimit>25</tt:FrameRateLimit>"
+            "<tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>8192</tt:BitrateLimit></tt:RateControl>"
+            "<tt:H264><tt:GovLength>50</tt:GovLength><tt:H264Profile>High</tt:H264Profile></tt:H264>"
+            "<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address>"
+            "<tt:Port>0</tt:Port><tt:TTL>1</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast>"
+            "<tt:SessionTimeout>PT60S</tt:SessionTimeout>"
+            "</tt:VideoEncoderConfiguration>"
+            "<tt:PTZConfiguration token=\"PTZConfig_1\">"
+            "<tt:Name>PTZConfig_1</tt:Name><tt:UseCount>1</tt:UseCount>"
+            "<tt:NodeToken>PTZNode_1</tt:NodeToken>"
+            "<tt:DefaultAbsolutePantTiltPositionSpace>http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace</tt:DefaultAbsolutePantTiltPositionSpace>"
+            "<tt:DefaultContinuousPanTiltVelocitySpace>http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace</tt:DefaultContinuousPanTiltVelocitySpace>"
+            "<tt:DefaultPTZSpeed><tt:PanTilt x=\"1\" y=\"1\"/><tt:Zoom x=\"1\"/></tt:DefaultPTZSpeed>"
+            "<tt:DefaultPTZTimeout>PT5S</tt:DefaultPTZTimeout>"
+            "</tt:PTZConfiguration>"
+            "</trt:Profiles></trt:GetProfilesResponse>"
+        ) % PROFILE_TOKEN
+        self._reply(envelope(body))
+
+    def _video_sources(self):
+        body = (
+            '<trt:GetVideoSourcesResponse><trt:VideoSources token="VideoSource_1">'
+            "<tt:Framerate>25</tt:Framerate>"
+            "<tt:Resolution><tt:Width>3840</tt:Width><tt:Height>2160</tt:Height></tt:Resolution>"
+            "<tt:Imaging><tt:Brightness>50</tt:Brightness><tt:ColorSaturation>50</tt:ColorSaturation>"
+            "<tt:Contrast>50</tt:Contrast><tt:Sharpness>50</tt:Sharpness>"
+            "<tt:Exposure><tt:ExposureTime>10</tt:ExposureTime><tt:Gain>50</tt:Gain></tt:Exposure>"
+            "<tt:WhiteBalance><tt:CbGain>50</tt:CbGain><tt:CrGain>50</tt:CrGain></tt:WhiteBalance>"
+            "</tt:Imaging></trt:VideoSources></trt:GetVideoSourcesResponse>"
+        )
+        self._reply(envelope(body))
+
+    def _stream_uri(self, action):
+        uri = STREAM_URI.format(host=self.server.camera_host)
+        if action == "GetSnapshotUri":
+            body = (
+                '<trt:GetSnapshotUriResponse><trt:MediaUri><tt:Uri>http://%s/ISAPI/Streaming/channels/101/picture</tt:Uri>'
+                "<tt:InvalidAfterConnect>false</tt:InvalidAfterConnect>"
+                "<tt:InvalidAfterReboot>false</tt:InvalidAfterReboot>"
+                "<tt:Timeout>PT0S</tt:Timeout></trt:MediaUri></trt:GetSnapshotUriResponse>"
+            ) % self.server.camera_host
+        else:
+            body = (
+                '<trt:GetStreamUriResponse><trt:MediaUri><tt:Uri>%s</tt:Uri>'
+                "<tt:InvalidAfterConnect>false</tt:InvalidAfterConnect>"
+                "<tt:InvalidAfterReboot>false</tt:InvalidAfterReboot>"
+                "<tt:Timeout>PT0S</tt:Timeout></trt:MediaUri></trt:GetStreamUriResponse>"
+            ) % uri
+        self._reply(envelope(body))
+
+    # -- ptz service ------------------------------------------------------
+    def _nodes(self):
+        body = (
+            '<tptz:GetNodesResponse><tptz:PTZNode token="PTZNode_1" FixedHomePosition="false">'
+            "<tt:Name>PTZNode_1</tt:Name>"
+            "<tt:SupportedPTZSpaces>"
+            "<tt:AbsolutePanTiltPositionSpace><tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace</tt:URI>"
+            "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+            "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:AbsolutePanTiltPositionSpace>"
+            "<tt:RelativePanTiltTranslationSpace><tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace</tt:URI>"
+            "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+            "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:RelativePanTiltTranslationSpace>"
+            "<tt:ContinuousPanTiltVelocitySpace><tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace</tt:URI>"
+            "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+            "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:ContinuousPanTiltVelocitySpace>"
+            "<tt:AbsoluteZoomPositionSpace><tt:URI>http://www.onvif.org/ver10/tptz/ZoomSpaces/PositionGenericSpace</tt:URI>"
+            "<tt:XRange><tt:Min>0</tt:Min><tt:Max>1</tt:Max></tt:XRange></tt:AbsoluteZoomPositionSpace>"
+            "<tt:ContinuousZoomVelocitySpace><tt:URI>http://www.onvif.org/ver10/tptz/ZoomSpaces/VelocityGenericSpace</tt:URI>"
+            "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange></tt:ContinuousZoomVelocitySpace>"
+            "</tt:SupportedPTZSpaces>"
+            "<tt:MaximumNumberOfPresets>202</tt:MaximumNumberOfPresets>"
+            "<tt:HomeSupported>false</tt:HomeSupported>"
+            "</tptz:PTZNode></tptz:GetNodesResponse>"
+        )
+        self._reply(envelope(body))
+
+    def _ptz_configs(self):
+        body = (
+            '<tptz:GetConfigurationsResponse><tptz:PTZConfiguration token="PTZConfig_1">'
+            "<tt:Name>PTZConfig_1</tt:Name><tt:UseCount>1</tt:UseCount>"
+            "<tt:NodeToken>PTZNode_1</tt:NodeToken>"
+            "<tt:DefaultPTZTimeout>PT5S</tt:DefaultPTZTimeout>"
+            "</tptz:PTZConfiguration></tptz:GetConfigurationsResponse>"
+        )
+        self._reply(envelope(body))
+
+    def _ptz_options(self):
+        body = (
+            '<tptz:GetConfigurationOptionsResponse><tptz:PTZConfigurationOptions>'
+            "<tt:Spaces>"
+            "<tt:AbsolutePanTiltPositionSpace><tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace</tt:URI>"
+            "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+            "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:AbsolutePanTiltPositionSpace>"
+            "<tt:ContinuousPanTiltVelocitySpace><tt:URI>http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace</tt:URI>"
+            "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+            "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:ContinuousPanTiltVelocitySpace>"
+            "<tt:ContinuousZoomVelocitySpace><tt:URI>http://www.onvif.org/ver10/tptz/ZoomSpaces/VelocityGenericSpace</tt:URI>"
+            "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange></tt:ContinuousZoomVelocitySpace>"
+            "</tt:Spaces>"
+            "<tt:PTZTimeout><tt:Min>PT0S</tt:Min><tt:Max>PT30S</tt:Max></tt:PTZTimeout>"
+            "</tptz:PTZConfigurationOptions>"
+            "</tptz:GetConfigurationOptionsResponse>"
+        )
+        self._reply(envelope(body))
+
+    def _continuous_move(self, body, state):
+        pt = tag(body, "PanTilt")
+        if pt:
+            pan = attr(pt, "x", 0.0)
+            tilt = attr(pt, "y", 0.0)
+        else:
+            pan = tilt = 0.0
+        zt = tag(body, "Zoom")
+        zoom = attr(zt, "x", 0.0) if zt else 0.0
+        timeout = tag(body, "Timeout")
+        duration = 1.0
+        if timeout:
+            m = re.match(r"PT([\d.]+)S", timeout)
+            if m:
+                duration = float(m.group(1))
+        LOG.info("ContinuousMove pan=%.2f tilt=%.2f zoom=%.2f dauer=%.1fs", pan, tilt, zoom, duration)
+        state.move(pan, tilt, zoom, duration)
+        self._reply(envelope("<tptz:ContinuousMoveResponse/>"))
+
+    def _goto_preset(self, body, state):
+        token = tag(body, "PresetToken") or ""
+        ok = state.goto_preset(token)
+        if ok:
+            self._reply(envelope("<tptz:GotoPresetResponse/>"))
+        else:
+            self._fault("Preset nicht gefunden: %s" % token)
+
+    def _get_presets(self, state):
+        items = "".join(
+            '<tptz:Preset token="%s"><tt:Name>%s</tt:Name></tptz:Preset>' % (p["token"], p["name"])
+            for p in state.presets.values()
+        )
+        self._reply(envelope("<tptz:GetPresetsResponse>%s</tptz:GetPresetsResponse>" % items))
+
+    def _set_preset(self, body, state):
+        token = tag(body, "PresetToken")
+        name = tag(body, "Name") or "Preset"
+        if not token:
+            token = str(max(int(k) for k in state.presets) + 1)
+        state.presets[str(token)] = {"token": str(token), "name": name, "pan": 0.0, "tilt": 0.0, "zoom": 0.0}
+        body_out = '<tptz:SetPresetResponse><tptz:PresetToken>%s</tptz:PresetToken></tptz:SetPresetResponse>' % token
+        self._reply(envelope(body_out))
+
+    def _status(self, state):
+        with state.lock:
+            pan, tilt, zoom, moving = state.pan, state.tilt, state.zoom, state.moving
+        body = (
+            "<tptz:GetStatusResponse><tptz:PTZStatus>"
+            "<tt:Position><tt:PanTilt x=\"%.4f\" y=\"%.4f\"/><tt:Zoom x=\"%.4f\"/></tt:Position>"
+            "<tt:MoveStatus><tt:PanTilt>%s</tt:PanTilt><tt:Zoom>%s</tt:Zoom></tt:MoveStatus>"
+            "<tt:UtcTime>%s</tt:UtcTime></tt:PTZStatus></tptz:GetStatusResponse>"
+        ) % (pan, tilt, zoom,
+             "MOVING" if moving else "IDLE",
+             "MOVING" if moving else "IDLE",
+             datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self._reply(envelope(body))
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    ap = argparse.ArgumentParser(description="ONVIF-PTZ-Proxy fuer Anjoy/Hikvision-OEM-Kamera")
+    ap.add_argument("--cam", required=True, help="IP der Kamera")
+    ap.add_argument("--listen", default="0.0.0.0", help="Listen-Adresse")
+    ap.add_argument("--port", type=int, default=8002, help="Listen-Port")
+    ap.add_argument("--advertise", default=None, help="Adresse, die im ONVIF-XAddr steht")
+    ap.add_argument("--session", default=None, help="Session-ID (hex)")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args()
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+    session = int(args.session, 16) if args.session else None
+    sdk = SdkClient(args.cam, 8000, session)
+    if not sdk.login():
+        LOG.error("Login fehlgeschlagen - Proxy startet trotzdem, Befehle schlagen fehl")
+
+    advertise = args.advertise or "%s:%d" % (args.listen if args.listen != "0.0.0.0" else "127.0.0.1", args.port)
+    server = Server((args.listen, args.port), Handler)
+    server.state = State(sdk, args.cam)
+    server.advertise = advertise
+    server.camera_host = args.cam
+    LOG.info("ONVIF-PTZ-Proxy laeuft auf %s:%d, Kamera %s, XAddr %s",
+             args.listen, args.port, args.cam, advertise)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        LOG.info("Beende.")
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()
