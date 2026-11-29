@@ -55,7 +55,7 @@ class SdkClient:
     aggressive Verbindungslimit der OEM-Firmware.
     """
 
-    def __init__(self, host, port=8000, session=None, min_interval=1.0, heartbeat=5.0, timeout=4.0, retry=True):
+    def __init__(self, host, port=8000, session=None, min_interval=2.5, heartbeat=0.0, timeout=4.0, retry=True):
         self.host = host
         self.port = port
         self.session = session or int.from_bytes(os.urandom(4), "big") | 0x01000000
@@ -84,7 +84,13 @@ class SdkClient:
                 + struct.pack(">I", 0x00011000) + body)
 
     def _heartbeat_loop(self):
-        """Haelt die Session offen: schickt bei Inaktivitaet ein Keepalive."""
+        """Optionaler periodischer Keepalive (0 = aus, Default).
+
+        Der App-Mitschnitt zeigt: Keepalives nur einmal nach dem Login,
+        danach sendet die App nur noch PTZ-Befehle mit 2-10s Abstand.
+        """
+        if self._heartbeat <= 0:
+            return
         while not self._hb_stop.is_set():
             if self._hb_stop.wait(self._heartbeat):
                 break
@@ -205,6 +211,11 @@ class SdkClient:
         reply = self._send_raw(pkt)
         if reply and b"MC800S" in reply:
             LOG.info("Login ok, Session 0x%08x", self.session)
+            # Einmaliger Keepalive direkt nach dem Login (wie die App)
+            try:
+                self._send_raw(self._keepalive_packet(), timeout=4.0)
+            except Exception:  # noqa: BLE001
+                pass
             return True
         LOG.error("Login fehlgeschlagen: %s", reply.hex() if reply else "keine Antwort")
         return False
@@ -791,10 +802,10 @@ def main():
     ap.add_argument("--listen", default="0.0.0.0", help="Listen-Adresse")
     ap.add_argument("--port", type=int, default=8002, help="Listen-Port")
     ap.add_argument("--advertise", default=None, help="Adresse, die im ONVIF-XAddr steht")
-    ap.add_argument("--min-interval", type=float, default=1.0,
-                    help="Mindestabstand zwischen Befehlen in Sekunden (Default 1.0)")
-    ap.add_argument("--heartbeat", type=float, default=5.0,
-                    help="Keepalive-Intervall in Sekunden (Default 5.0)")
+    ap.add_argument("--min-interval", type=float, default=2.5,
+                    help="Mindestabstand zwischen Befehlen in Sekunden (Default 2.5)")
+    ap.add_argument("--heartbeat", type=float, default=0.0,
+                    help="Periodischer Keepalive in Sekunden (0 = nur einmal nach Login)")
     ap.add_argument("--timeout", type=float, default=4.0,
                     help="Kamera-I/O-Timeout in Sekunden (Default 4.0)")
     ap.add_argument("--retry", type=lambda v: str(v).lower() not in ("0", "false", "no", "off"),
