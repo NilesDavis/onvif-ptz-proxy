@@ -55,7 +55,7 @@ class SdkClient:
     aggressive Verbindungslimit der OEM-Firmware.
     """
 
-    def __init__(self, host, port=8000, session=None, min_interval=1.0, heartbeat=5.0):
+    def __init__(self, host, port=8000, session=None, min_interval=1.0, heartbeat=5.0, timeout=4.0):
         self.host = host
         self.port = port
         self.session = session or int.from_bytes(os.urandom(4), "big") | 0x01000000
@@ -63,6 +63,7 @@ class SdkClient:
         self._lock = threading.Lock()
         self._sock = None
         self._buffer = b""
+        self._timeout = timeout
         self._min_interval = min_interval
         self._last_send = 0.0
         self._busy = 0
@@ -99,7 +100,8 @@ class SdkClient:
         self._hb_stop.set()
 
     # -- Verbindung ------------------------------------------------------
-    def _connect(self, timeout=6.0):
+    def _connect(self, timeout=None):
+        timeout = self._timeout if timeout is None else timeout
         if self._sock is not None:
             return True
         try:
@@ -143,8 +145,9 @@ class SdkClient:
         rest = self._recv_exact(length - 16, timeout)
         return head + rest
 
-    def _send_raw(self, payload, expect_reply=True, timeout=6.0):
+    def _send_raw(self, payload, expect_reply=True, timeout=None):
         """Sendet und liest die Antwort auf der offenen Verbindung."""
+        timeout = self._timeout if timeout is None else timeout
         if not self._connect(timeout):
             return None
         try:
@@ -156,7 +159,7 @@ class SdkClient:
             self._close()
             return None
 
-    def _send(self, payload, expect_reply=True, timeout=6.0, _retry=True):
+    def _send(self, payload, expect_reply=True, timeout=None, _retry=True):
         with self._lock:
             # Rate-Limiting: Mindestabstand zwischen Befehlen
             delta = time.monotonic() - self._last_send
@@ -263,7 +266,8 @@ NS_TT = "http://www.onvif.org/ver10/schema"
 
 PROFILE_TOKEN = "Profile_1"
 PTZ_TOKEN = "ptz0"
-STREAM_URI = "rtsp://{host}:554/Streaming/Channels/101"
+STREAM_URI = "rtsp://{host}:554{path}"
+STREAM_PATH = "/Streaming/Channels/101"
 
 ENVELOPE = (
     '<?xml version="1.0" encoding="UTF-8"?>'
@@ -633,7 +637,7 @@ class Handler(BaseHTTPRequestHandler):
         self._reply(envelope(body))
 
     def _stream_uri(self, action):
-        uri = STREAM_URI.format(host=self.server.camera_host)
+        uri = STREAM_URI.format(host=self.server.camera_host, path=self.server.stream_path)
         if action == "GetSnapshotUri":
             body = (
                 '<trt:GetSnapshotUriResponse><trt:MediaUri><tt:Uri>http://%s/ISAPI/Streaming/channels/101/picture</tt:Uri>'
@@ -790,15 +794,22 @@ def main():
                     help="Mindestabstand zwischen Befehlen in Sekunden (Default 1.0)")
     ap.add_argument("--heartbeat", type=float, default=5.0,
                     help="Keepalive-Intervall in Sekunden (Default 5.0)")
+    ap.add_argument("--timeout", type=float, default=4.0,
+                    help="Kamera-I/O-Timeout in Sekunden (Default 4.0)")
+    ap.add_argument("--stream-path", default=STREAM_PATH,
+                    help="RTSP-Pfad (Default %s)" % STREAM_PATH)
+    ap.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"],
+                    help="Log-Level (Default info)")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
+    level = logging.DEBUG if args.verbose else getattr(logging, args.log_level.upper(), logging.INFO)
     logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
+        level=level,
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
-    sdk = SdkClient(args.cam, 8000, None, args.min_interval, args.heartbeat)
+    sdk = SdkClient(args.cam, 8000, None, args.min_interval, args.heartbeat, args.timeout)
     if not sdk.login():
         LOG.error("Login fehlgeschlagen - Proxy startet trotzdem, Befehle schlagen fehl")
 
@@ -807,6 +818,7 @@ def main():
     server.state = State(sdk, args.cam)
     server.advertise = advertise
     server.camera_host = args.cam
+    server.stream_path = args.stream_path
     LOG.info("ONVIF-PTZ-Proxy laeuft auf %s:%d, Kamera %s, XAddr %s",
              args.listen, args.port, args.cam, advertise)
     try:
