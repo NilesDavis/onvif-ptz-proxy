@@ -55,7 +55,7 @@ class SdkClient:
     aggressive Verbindungslimit der OEM-Firmware.
     """
 
-    def __init__(self, host, port=8000, session=None, min_interval=0.4, heartbeat=15.0):
+    def __init__(self, host, port=8000, session=None, min_interval=0.4, heartbeat=5.0):
         self.host = host
         self.port = port
         self.session = session or int.from_bytes(os.urandom(4), "big") | 0x01000000
@@ -74,8 +74,15 @@ class SdkClient:
         self._hb_thread.start()
 
     # -- Heartbeat -------------------------------------------------------
+    def _keepalive_packet(self):
+        """Echtes Keepalive-Paket der App (32 Byte, Typ 0x00011000)."""
+        body = struct.pack(">I", self.session) + struct.pack(">I", 0x00010001) + b"\x00" * 8
+        return (struct.pack(">II", 8 + 4 + 4 + len(body), MAGIC)
+                + struct.pack(">I", self._next_seq())
+                + struct.pack(">I", 0x00011000) + body)
+
     def _heartbeat_loop(self):
-        """Haelt die Session offen: schickt bei Inaktivitaet ein neutrales Paket."""
+        """Haelt die Session offen: schickt bei Inaktivitaet ein Keepalive."""
         while not self._hb_stop.is_set():
             if self._hb_stop.wait(self._heartbeat):
                 break
@@ -83,10 +90,10 @@ class SdkClient:
                 if self._busy or self._sock is None:
                     continue
                 try:
-                    LOG.debug("Heartbeat")
-                    self._send_raw(self.ptz_packet(0), timeout=4.0)
+                    LOG.debug("Keepalive")
+                    self._send_raw(self._keepalive_packet(), timeout=4.0)
                 except Exception as exc:  # noqa: BLE001
-                    LOG.debug("Heartbeat fehlgeschlagen: %s", exc)
+                    LOG.debug("Keepalive fehlgeschlagen: %s", exc)
 
     def stop_heartbeat(self):
         self._hb_stop.set()
