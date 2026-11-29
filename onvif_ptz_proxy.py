@@ -48,7 +48,12 @@ IRIS_OPEN, IRIS_CLOSE = 15, 16
 
 
 class SdkClient:
-    """Verbindung zur Kamera auf Port 8000."""
+    """Persistente Verbindung zur Kamera auf Port 8000.
+
+    Oeffnet TCP-Verbindungen nur bei Bedarf und haelt sie offen: ein Login,
+    danach alle PTZ-Befehle auf derselben Verbindung. Das vermeidet das
+    aggressive Verbindungslimit der OEM-Firmware.
+    """
 
     def __init__(self, host, port=8000, session=None):
         self.host = host
@@ -56,29 +61,66 @@ class SdkClient:
         self.session = session or int.from_bytes(os.urandom(4), "big") | 0x01000000
         self.seq = 0x10000000
         self._lock = threading.Lock()
+        self._sock = None
+        self._buffer = b""
 
-    # -- Basis ------------------------------------------------------------
-    def _send_raw(self, payload, expect_reply=True, timeout=6.0):
-        """Sendet ohne Lock (darf nur aus bereits gesperrtem Kontext aufgerufen werden)."""
+    # -- Verbindung ------------------------------------------------------
+    def _connect(self, timeout=6.0):
+        if self._sock is not None:
+            return True
         try:
-            s = socket.create_connection((self.host, self.port), timeout=timeout)
+            self._sock = socket.create_connection((self.host, self.port), timeout=timeout)
+            self._sock.settimeout(timeout)
+            self._buffer = b""
+            return True
         except OSError as exc:
             LOG.warning("Verbindung zu %s:%s fehlgeschlagen: %s", self.host, self.port, exc)
-            return None
-        try:
-            s.sendall(payload)
-            if not expect_reply:
-                return b""
-            s.settimeout(timeout)
+            self._sock = None
+            return False
+
+    def _close(self):
+        if self._sock is not None:
             try:
-                return s.recv(2048)
-            except socket.timeout:
-                return b""
-        finally:
-            try:
-                s.close()
+                self._sock.close()
             except OSError:
                 pass
+            self._sock = None
+            self._buffer = b""
+
+    def _recv_exact(self, n, timeout):
+        buf = self._buffer
+        while len(buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(buf)))
+            if not chunk:
+                self._close()
+                return buf
+            buf += chunk
+        self._buffer = buf[n:]
+        return buf[:n]
+
+    def _recv_packet(self, timeout):
+        """Liest ein vollstaendiges SDK-Paket (4-Byte-Laenge + Rest)."""
+        head = self._recv_exact(16, timeout)
+        if len(head) < 16:
+            return head or b""
+        length = struct.unpack(">I", head[:4])[0]
+        if length < 16 or length > 65536:
+            return head
+        rest = self._recv_exact(length - 16, timeout)
+        return head + rest
+
+    def _send_raw(self, payload, expect_reply=True, timeout=6.0):
+        """Sendet und liest die Antwort auf der offenen Verbindung."""
+        if not self._connect(timeout):
+            return None
+        try:
+            self._sock.sendall(payload)
+            if not expect_reply:
+                return b""
+            return self._recv_packet(timeout)
+        except (OSError, socket.timeout):
+            self._close()
+            return None
 
     def _send(self, payload, expect_reply=True, timeout=6.0, _retry=True):
         with self._lock:
@@ -154,6 +196,10 @@ class SdkClient:
 
     def goto_preset(self, number):
         return self._send(self.preset_packet(number))
+
+    def close(self):
+        with self._lock:
+            self._close()
 
 
 # ---------------------------------------------------------------------------
