@@ -65,6 +65,17 @@ You get a `camera.*` entity plus the `onvif.ptz` service
 Video streaming is **not** handled by the proxy — point go2rtc/Generic Camera at
 the camera's RTSP stream directly.
 
+## Home Assistant Add-on
+
+This repository is also a Home Assistant add-on repository:
+
+1. Settings → Add-ons → Add-on Store → ⋮ → **Repositories**
+2. Add `https://github.com/NilesDavis/onvif-ptz-proxy`
+3. Install **ONVIF PTZ Proxy**, set `camera_host` to your camera IP.
+4. Point the HA ONVIF integration at the add-on's host and port `8002`.
+
+The add-on runs the same pure-Python proxy — no vendor libraries needed.
+
 ## Supported ONVIF operations
 
 **Device:** `GetSystemDateAndTime`, `GetCapabilities`, `GetServices`,
