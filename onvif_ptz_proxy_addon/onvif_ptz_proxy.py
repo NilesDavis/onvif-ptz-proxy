@@ -55,7 +55,7 @@ class SdkClient:
     aggressive Verbindungslimit der OEM-Firmware.
     """
 
-    def __init__(self, host, port=8000, session=None, min_interval=2.5, heartbeat=0.0, timeout=4.0, retry=True):
+    def __init__(self, host, port=8000, session=None, min_interval=3.0, heartbeat=0.0, timeout=4.0, retry=True):
         self.host = host
         self.port = port
         self.session = session or int.from_bytes(os.urandom(4), "big") | 0x01000000
@@ -802,8 +802,8 @@ def main():
     ap.add_argument("--listen", default="0.0.0.0", help="Listen-Adresse")
     ap.add_argument("--port", type=int, default=8002, help="Listen-Port")
     ap.add_argument("--advertise", default=None, help="Adresse, die im ONVIF-XAddr steht")
-    ap.add_argument("--min-interval", type=float, default=2.5,
-                    help="Mindestabstand zwischen Befehlen in Sekunden (Default 2.5)")
+    ap.add_argument("--min-interval", type=float, default=3.0,
+                    help="Mindestabstand zwischen Befehlen in Sekunden (Default 3.0)")
     ap.add_argument("--heartbeat", type=float, default=0.0,
                     help="Periodischer Keepalive in Sekunden (0 = nur einmal nach Login)")
     ap.add_argument("--timeout", type=float, default=4.0,
