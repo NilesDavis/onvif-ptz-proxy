@@ -246,9 +246,12 @@ class SdkClient:
                 time.sleep(self._min_interval - delta)
             self._busy += 1
             try:
-                if not self._logged_in:
-                    if not self._login_unlocked():
-                        return None
+                # Die Kamera entwertet die Session nach kurzer Zeit: zwischen
+                # Login und Befehl duerfen nur Sekunden liegen. Deshalb vor
+                # jedem Befehl ein frischer Login (zwei Pakete, wie die App).
+                self._logged_in = False
+                if not self._login_unlocked():
+                    return None
                 reply = self._one_shot(payload, timeout, expect_reply)
                 if reply is None and _retry and self._retry_enabled:
                     LOG.info("Versuche erneuten Login ...")
