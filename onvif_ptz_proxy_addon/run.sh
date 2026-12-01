@@ -7,12 +7,13 @@ CAM=$(python3 -c "import json;print(json.load(open('$OPTIONS'))['camera_host'])"
 CAM_USER=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('camera_user', 'admin'))")
 CAM_PASS=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('camera_password', ''))")
 LISTEN=$(python3 -c "import json;print(json.load(open('$OPTIONS'))['listen_port'])")
-MIN=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('min_interval', 3.0))")
-HB=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('heartbeat', 5.0))")
-TIMEOUT=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('timeout', 4.0))")
+MIN=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('min_interval', 1.0))")
+HB=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('heartbeat', 0.0))")
+TIMEOUT=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('timeout', 6.0))")
 SPATH=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('stream_path', '/Streaming/Channels/101'))")
 LEVEL=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('log_level', 'info'))")
 RETRY=$(python3 -c "import json;print(str(json.load(open('$OPTIONS')).get('retry', True)).lower())")
+L2=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('login2_packet', ''))")
 
 ADV=$(hostname -i 2>/dev/null | awk '{print $1}')
 [ -z "$ADV" ] && ADV="0.0.0.0"
@@ -28,6 +29,8 @@ exec python3 /app/onvif_ptz_proxy.py \
     --listen 0.0.0.0 \
     --min-interval "$MIN" \
     --heartbeat "$HB" \
+    --login2-file /data/login2.hex \
+    --login2-packet "$L2" \
     --timeout "$TIMEOUT" \
     --stream-path "$SPATH" \
     --log-level "$LEVEL" \

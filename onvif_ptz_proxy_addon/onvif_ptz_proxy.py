@@ -49,14 +49,17 @@ IRIS_OPEN, IRIS_CLOSE = 15, 16
 
 
 class SdkClient:
-    """Persistente Verbindung zur Kamera auf Port 8000.
+    """Verbindung zur Kamera auf Port 8000 - eine Verbindung pro Paket.
 
-    Oeffnet TCP-Verbindungen nur bei Bedarf und haelt sie offen: ein Login,
-    danach alle PTZ-Befehle auf derselben Verbindung. Das vermeidet das
-    aggressive Verbindungslimit der OEM-Firmware.
+    Der App-Mitschnitt zeigt das Muster: Login 1, Login 2 und jeder
+    PTZ-Befehl laufen jeweils ueber eine frische TCP-Verbindung, die danach
+    sofort geschlossen wird. Die Session-ID verbindet sie logisch. Eine
+    Dauerverbindung belegt dagegen die wenigen Verbindungs-Slots der
+    OEM-Firmware und blockiert den Proxy selbst.
     """
 
-    def __init__(self, host, port=8000, session=None, min_interval=3.0, heartbeat=0.0, timeout=4.0, retry=True):
+    def __init__(self, host, port=8000, session=None, min_interval=1.0, heartbeat=0.0,
+                 timeout=6.0, retry=True, login2_file=None, login2_packet=None):
         self.host = host
         self.port = port
         self.session = session or int.from_bytes(os.urandom(4), "big") | 0x01000000
@@ -72,9 +75,43 @@ class SdkClient:
         self._cmd_count = 0
         self._refresh_after = 4
         self._heartbeat = heartbeat
+        self._logged_in = False
+        self._login2 = self._load_login2(login2_file, login2_packet)
         self._hb_stop = threading.Event()
         self._hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
         self._hb_thread.start()
+
+    # -- Login-2-Paket ---------------------------------------------------
+    @staticmethod
+    def _load_login2(path, packet_hex=None):
+        """Laedt das Login-2-Paket (84 Byte).
+
+        Bevorzugt aus der Add-on-Option (Hex-String), sonst aus einer lokalen
+        Datei. Das Paket enthaelt das verschluesselte Passwort und gehoert
+        deshalb nicht ins Repository.
+        """
+        data = None
+        if packet_hex:
+            try:
+                data = bytes.fromhex(packet_hex.strip())
+            except ValueError:
+                LOG.warning("login2_packet ist kein gueltiges Hex")
+                data = None
+        if data is None and path and os.path.exists(path):
+            try:
+                data = bytes.fromhex(open(path).read().strip())
+            except (OSError, ValueError) as exc:
+                LOG.warning("Login-2-Datei nicht lesbar (%s): %s", path, exc)
+                data = None
+        elif data is None and path:
+            LOG.debug("Login-2-Datei nicht vorhanden: %s", path)
+        if data is None:
+            return None
+        if len(data) != 84:
+            LOG.warning("Login-2-Paket hat %d Bytes, erwartet 84", len(data))
+            return None
+        LOG.info("Login-2-Paket geladen (%d Bytes)", len(data))
+        return data
 
     # -- Heartbeat -------------------------------------------------------
     def _keepalive_packet(self):
@@ -85,24 +122,24 @@ class SdkClient:
                 + struct.pack(">I", 0x00011000) + body)
 
     def _heartbeat_loop(self):
-        """Optionaler periodischer Keepalive (0 = aus, Default).
+        """Optionaler Keepalive auf eigener Verbindung (0 = aus, Default).
 
-        Der App-Mitschnitt zeigt: Keepalives nur einmal nach dem Login,
-        danach sendet die App nur noch PTZ-Befehle mit 2-10s Abstand.
+        Die App haelt keine Dauerverbindung; Keepalives laufen dort ebenfalls
+        als Einzelpakete. Default ist aus, weil jede Verbindung einen der
+        wenigen Slots belegt.
         """
         if self._heartbeat <= 0:
             return
         while not self._hb_stop.is_set():
             if self._hb_stop.wait(self._heartbeat):
                 break
-            with self._lock:
-                if self._busy or self._sock is None:
-                    continue
-                try:
-                    LOG.debug("Keepalive")
-                    self._send_raw(self._keepalive_packet(), timeout=4.0)
-                except Exception as exc:  # noqa: BLE001
-                    LOG.debug("Keepalive fehlgeschlagen: %s", exc)
+            if self._busy:
+                continue
+            try:
+                LOG.debug("Keepalive")
+                self._one_shot(self._keepalive_packet(), timeout=4.0)
+            except Exception as exc:  # noqa: BLE001
+                LOG.debug("Keepalive fehlgeschlagen: %s", exc)
 
     def stop_heartbeat(self):
         self._hb_stop.set()
@@ -131,6 +168,46 @@ class SdkClient:
             self._sock = None
             self._buffer = b""
 
+    @staticmethod
+    def _recv_packet_sock(sock, timeout):
+        """Liest ein vollstaendiges SDK-Paket (4-Byte-Laenge + Rest) von sock."""
+        sock.settimeout(timeout)
+        buf = b""
+        while len(buf) < 4:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return buf
+            buf += chunk
+        length = struct.unpack(">I", buf[:4])[0]
+        if length < 4 or length > 65536:
+            return buf
+        while len(buf) < length:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        return buf
+
+    def _one_shot(self, payload, timeout=None, expect_reply=True):
+        """Sendet ein Paket auf einer frischen Verbindung und schliesst sie sofort."""
+        timeout = self._timeout if timeout is None else timeout
+        sock = None
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=timeout)
+            sock.sendall(payload)
+            if not expect_reply:
+                return b""
+            return self._recv_packet_sock(sock, timeout)
+        except (OSError, socket.timeout) as exc:
+            LOG.debug("One-Shot fehlgeschlagen: %s", exc)
+            return None
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
     def _recv_exact(self, n, timeout):
         buf = self._buffer
         while len(buf) < n:
@@ -154,18 +231,8 @@ class SdkClient:
         return head + rest
 
     def _send_raw(self, payload, expect_reply=True, timeout=None):
-        """Sendet und liest die Antwort auf der offenen Verbindung."""
-        timeout = self._timeout if timeout is None else timeout
-        if not self._connect(timeout):
-            return None
-        try:
-            self._sock.sendall(payload)
-            if not expect_reply:
-                return b""
-            return self._recv_packet(timeout)
-        except (OSError, socket.timeout):
-            self._close()
-            return None
+        """Kompatibilitaet: laeuft ebenfalls als One-Shot."""
+        return self._one_shot(payload, timeout, expect_reply)
 
     def _send(self, payload, expect_reply=True, timeout=None, _retry=True):
         with self._lock:
@@ -175,11 +242,14 @@ class SdkClient:
                 time.sleep(self._min_interval - delta)
             self._busy += 1
             try:
-                reply = self._send_raw(payload, expect_reply, timeout)
+                if not self._logged_in:
+                    if not self._login_unlocked():
+                        return None
+                reply = self._one_shot(payload, timeout, expect_reply)
                 if reply is None and _retry and self._retry_enabled:
                     LOG.info("Versuche erneuten Login ...")
                     if self._login_unlocked():
-                        reply = self._send_raw(payload, expect_reply, timeout)
+                        reply = self._one_shot(payload, timeout, expect_reply)
                 self._last_send = time.monotonic()
                 return reply
             finally:
@@ -195,7 +265,13 @@ class SdkClient:
             return self._login_unlocked()
 
     def _login_unlocked(self):
-        """RSA-Login; die Kamera akzeptiert jede Session-ID."""
+        """Login 1 (RSA-Key) und Login 2 (Passwort), je auf eigener Verbindung.
+
+        Die Kamera quittiert schon Login 1 mit ihrer Seriennummer, die Session
+        ist danach aber nicht authentifiziert: PTZ-Befehle werden mit Status 1
+        bestaetigt und trotzdem nicht ausgefuehrt. Erst Login 2 schliesst die
+        Authentifizierung ab.
+        """
         from cryptography.hazmat.primitives.asymmetric import rsa
         from cryptography.hazmat.primitives import serialization
 
@@ -209,17 +285,26 @@ class SdkClient:
         body += user + pub
         pkt = struct.pack(">II", 8 + 4 + len(body), MAGIC)
         pkt += struct.pack(">I", 0x00000000) + body
-        reply = self._send_raw(pkt)
-        if reply and b"MC800S" in reply:
-            LOG.info("Login ok, Session 0x%08x", self.session)
-            # Einmaliger Keepalive direkt nach dem Login (wie die App)
-            try:
-                self._send_raw(self._keepalive_packet(), timeout=4.0)
-            except Exception:  # noqa: BLE001
-                pass
-            return True
-        LOG.error("Login fehlgeschlagen: %s", reply.hex() if reply else "keine Antwort")
-        return False
+
+        reply = self._one_shot(pkt)
+        if not (reply and b"MC800S" in reply):
+            LOG.error("Login 1 fehlgeschlagen: %s", reply.hex() if reply else "keine Antwort")
+            return False
+
+        if self._login2 is not None:
+            l2 = bytearray(self._login2)
+            l2[24:28] = struct.pack(">I", self.session)
+            r2 = self._one_shot(bytes(l2))
+            if not r2:
+                LOG.error("Login 2 fehlgeschlagen (keine Antwort)")
+                return False
+            LOG.info("Login 2 ok")
+        else:
+            LOG.warning("Kein Login-2-Paket konfiguriert - Session bleibt unvollstaendig")
+
+        LOG.info("Login ok, Session 0x%08x", self.session)
+        self._logged_in = True
+        return True
 
     # -- PTZ --------------------------------------------------------------
     def ptz_packet(self, value, cmd=CMD_PTZ):
@@ -859,16 +944,20 @@ class Server(ThreadingHTTPServer):
 def main():
     ap = argparse.ArgumentParser(description="ONVIF-PTZ-Proxy fuer Anjoy/Hikvision-OEM-Kamera")
     ap.add_argument("--cam", required=True, help="IP der Kamera")
-    ap.add_argument("--cam-user", default="admin", help="Kamera-Benutzer fuer ONVIF-Presets")
-    ap.add_argument("--cam-password", default="", help="Kamera-Passwort fuer ONVIF-Presets")
+    ap.add_argument("--cam-user", default="admin", help="Kamera-Benutzer (nur ONVIF-Presets)")
+    ap.add_argument("--cam-password", default="", help="Kamera-Passwort (nur ONVIF-Presets)")
+    ap.add_argument("--login2-file", default="/data/login2.hex",
+                    help="Hex-Datei mit dem 84-Byte-Login-2-Paket (Passwort-Auth)")
+    ap.add_argument("--login2-packet", default="",
+                    help="84-Byte-Login-2-Paket als Hex-String (hat Vorrang vor Datei)")
     ap.add_argument("--listen", default="0.0.0.0", help="Listen-Adresse")
     ap.add_argument("--port", type=int, default=8002, help="Listen-Port")
     ap.add_argument("--advertise", default=None, help="Adresse, die im ONVIF-XAddr steht")
-    ap.add_argument("--min-interval", type=float, default=3.0,
+    ap.add_argument("--min-interval", type=float, default=1.0,
                     help="Mindestabstand zwischen Befehlen in Sekunden (Default 3.0)")
     ap.add_argument("--heartbeat", type=float, default=0.0,
                     help="Periodischer Keepalive in Sekunden (0 = nur einmal nach Login)")
-    ap.add_argument("--timeout", type=float, default=4.0,
+    ap.add_argument("--timeout", type=float, default=6.0,
                     help="Kamera-I/O-Timeout in Sekunden (Default 4.0)")
     ap.add_argument("--retry", type=lambda v: str(v).lower() not in ("0", "false", "no", "off"),
                     default=True, help="Bei Fehler einen Reconnect versuchen (Default true)")
@@ -885,7 +974,8 @@ def main():
         format="%(asctime)s %(levelname)s %(message)s",
     )
 
-    sdk = SdkClient(args.cam, 8000, None, args.min_interval, args.heartbeat, args.timeout, args.retry)
+    sdk = SdkClient(args.cam, 8000, None, args.min_interval, args.heartbeat,
+                    args.timeout, args.retry, args.login2_file, args.login2_packet)
     if not sdk.login():
         LOG.error("Login fehlgeschlagen - Proxy startet trotzdem, Befehle schlagen fehl")
 
