@@ -291,7 +291,7 @@ ENVELOPE = (
 
 PRESETS = [
     {"token": str(i), "name": "Preset %d" % i, "pan": 0.0, "tilt": 0.0, "zoom": 0.0}
-    for i in range(1, 203)
+    for i in range(1, 257)
 ]
 
 
@@ -456,9 +456,7 @@ class State:
             self.sdk.ptz_stop(cmd)
 
     def goto_preset(self, token):
-        # Bevorzugt ONVIF: dort liegen die Presets, die auch die App sieht
-        if self.onvif is not None and self.onvif.goto_preset(str(token)):
-            return True
+        # Presets liegen im SDK-Speicher (dort legt auch die App sie an)
         with self.lock:
             p = self.presets.get(str(token))
         if not p:
@@ -473,18 +471,11 @@ class State:
         return True
 
     def set_preset(self, token):
-        # Bevorzugt ONVIF: sonst landet das Preset im SDK-Speicher (App sieht es nicht)
-        if token is not None and self.onvif is not None:
-            if self.onvif.set_preset(str(token), "Preset %s" % token):
-                return True
-        with self.lock:
-            if token is None:
-                token = str(max(int(k) for k in self.presets) + 1)
-            self.presets[str(token)] = {
-                "token": str(token), "name": "Preset %s" % token,
-                "pan": self.pan, "tilt": self.tilt, "zoom": self.zoom,
-            }
-        return self.sdk.set_preset(int(token))
+        # Bewusst nicht unterstuetzt: Presets werden in der App angelegt.
+        # Ein SetPreset ueber diese Schnittstelle hat schon einmal
+        # vorhandene Presets ueberschrieben.
+        LOG.warning("SetPreset nicht unterstuetzt - Presets in der App anlegen")
+        return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -822,15 +813,10 @@ class Handler(BaseHTTPRequestHandler):
             self._fault("Preset nicht gefunden: %s" % token)
 
     def _get_presets(self, state):
-        # Echte Presets der Kamera (ONVIF-Seite = das, was auch die App sieht)
-        presets = None
-        if state.onvif is not None:
-            presets = state.onvif.get_presets()
-        if not presets:
-            presets = [{"token": k, "name": v["name"]} for k, v in state.presets.items()]
+        # Nummerierte Presets wie in der App (1..256). Namen sind nicht abfragbar.
         items = "".join(
             '<tptz:Preset token="%s"><tt:Name>%s</tt:Name></tptz:Preset>' % (p["token"], p["name"])
-            for p in presets
+            for p in state.presets.values()
         )
         self._reply(envelope("<tptz:GetPresetsResponse>%s</tptz:GetPresetsResponse>" % items))
 
@@ -905,8 +891,7 @@ def main():
 
     advertise = args.advertise or "%s:%d" % (args.listen if args.listen != "0.0.0.0" else "127.0.0.1", args.port)
     server = Server((args.listen, args.port), Handler)
-    onvif = CameraOnvif(args.cam, 80, args.cam_user, args.cam_password)
-    server.state = State(sdk, args.cam, onvif)
+    server.state = State(sdk, args.cam)
     server.advertise = advertise
     server.camera_host = args.cam
     server.stream_path = args.stream_path
