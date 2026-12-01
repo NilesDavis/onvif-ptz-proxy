@@ -246,12 +246,9 @@ class SdkClient:
                 time.sleep(self._min_interval - delta)
             self._busy += 1
             try:
-                # Die Kamera entwertet die Session nach kurzer Zeit: zwischen
-                # Login und Befehl duerfen nur Sekunden liegen. Deshalb vor
-                # jedem Befehl ein frischer Login (zwei Pakete, wie die App).
-                self._logged_in = False
-                if not self._login_unlocked():
-                    return None
+                if not self._logged_in:
+                    if not self._login_unlocked():
+                        return None
                 reply = self._one_shot(payload, timeout, expect_reply)
                 if reply is None and _retry and self._retry_enabled:
                     LOG.info("Versuche erneuten Login ...")
@@ -311,6 +308,11 @@ class SdkClient:
 
         LOG.info("Login ok, Session 0x%08x", self.session)
         self._logged_in = True
+        # Direkt nach dem Login ein Keepalive (wie die App, eigene Verbindung)
+        try:
+            self._one_shot(self._keepalive_packet(), timeout=4.0)
+        except Exception:  # noqa: BLE001
+            pass
         return True
 
     # -- PTZ --------------------------------------------------------------
