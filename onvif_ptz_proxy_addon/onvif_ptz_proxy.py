@@ -77,6 +77,10 @@ class SdkClient:
         self._heartbeat = heartbeat
         self._logged_in = False
         self._login2 = self._load_login2(login2_file, login2_packet)
+        # Die Session aus dem Login-2-Paket uebernehmen: die Kamera bindet die
+        # Passwort-Antwort an die Session-ID, mit der sie erzeugt wurde.
+        if self._login2 is not None:
+            self.session = struct.unpack(">I", self._login2[24:28])[0]
         self._hb_stop = threading.Event()
         self._hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
         self._hb_thread.start()
