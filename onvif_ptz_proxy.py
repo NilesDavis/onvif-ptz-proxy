@@ -64,7 +64,13 @@ class SdkClient:
         self.host = host
         self.port = port
         self.session = session or int.from_bytes(os.urandom(4), "big") | 0x01000000
-        self.seq = 0x10000000
+        # Sequenznummern muessen monoton steigen: die Kamera verwirft
+        # Pakete mit kleinerer Nummer stillschweigend (Antwort Status 1,
+        # Befehl wird nicht ausgefuehrt). Daher zeitbasiert initialisieren.
+        # Die App nutzt 0xFADE als High-Word und Millisekunden im Low-Word
+        # (0xFADE6182, 0xFADE6189, ...). Andere High-Words verwirft die
+        # Kamera stillschweigend - Antwort Status 1, Befehl ohne Wirkung.
+        self.seq = 0xFADE0000 | (int(time.time() * 1000) & 0xFFFF)
         self._lock = threading.Lock()
         self._sock = None
         self._buffer = b""
@@ -122,12 +128,27 @@ class SdkClient:
         return data
 
     # -- Heartbeat -------------------------------------------------------
-    def _keepalive_packet(self):
-        """Echtes Keepalive-Paket der App (32 Byte, Typ 0x00011000)."""
+    def _keepalive_packet(self, typ=0x00011000):
+        """Keepalive-Paket der App (32/36 Byte, Typ 0x0011611d/0x00110150/0x00011000)."""
         body = struct.pack(">I", self.session) + struct.pack(">I", 0x00010001) + b"\x00" * 8
         return (struct.pack(">II", 8 + 4 + 4 + len(body), MAGIC)
                 + struct.pack(">I", self._next_seq())
-                + struct.pack(">I", 0x00011000) + body)
+                + struct.pack(">I", typ) + body)
+
+    def _config_packet(self):
+        """Config-Abfrage der App (36 Byte, Magic 0x5a000002)."""
+        body = struct.pack(">IIIII", self.session, 0x00010001, 0, 1, 1)
+        return (struct.pack(">II", 36, 0x5A000002)
+                + struct.pack(">I", self._next_seq())
+                + struct.pack(">I", 0x00020232) + body)
+
+    def _status_packet(self, typ=0x00020C04):
+        """Statusabfrage der App (48 Byte)."""
+        body = struct.pack(">IIIIIIII", self.session, 0x00010001, 0, 0,
+                           0x00000010, 1, 0, 0)
+        return (struct.pack(">II", 48, MAGIC)
+                + struct.pack(">I", self._next_seq())
+                + struct.pack(">I", typ) + body)
 
     def _logout_packet(self):
         """Logout-Paket der App (32 Byte, Typ 0x00010100).
@@ -244,21 +265,35 @@ class SdkClient:
             buf += chunk
         return buf
 
-    def _one_shot(self, payload, timeout=None, expect_reply=True):
-        """Sendet ein Paket auf einer frischen Verbindung und schliesst sie sofort."""
+    def _one_shot(self, payload, timeout=None, expect_reply=True, hold=0.04):
+        """Sendet ein Paket auf einer frischen Verbindung und schliesst sie sofort.
+
+        `hold` ist entscheidend: Die Kamera antwortet erst, wenn der Client
+        kurz wartet - ohne diese 40 ms laufen Keepalives und Befehle in
+        Timeouts (im App-Mitschnitt liegen Senden und Antwort 40 ms auseinander).
+        """
         timeout = self._timeout if timeout is None else timeout
         sock = None
         try:
             sock = socket.create_connection((self.host, self.port), timeout=timeout)
             sock.sendall(payload)
+            time.sleep(hold)
+            LOG.debug("SEND %d B: %s", len(payload), payload.hex())
             if not expect_reply:
                 return b""
-            return self._recv_packet_sock(sock, timeout)
+            reply = self._recv_packet_sock(sock, timeout)
+            LOG.debug("RECV %d B: %s", len(reply or b""), (reply or b"")[:24].hex())
+            return reply
         except (OSError, socket.timeout) as exc:
             LOG.debug("One-Shot fehlgeschlagen: %s", exc)
             return None
         finally:
             if sock is not None:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                    struct.pack("ii", 1, 0))
+                except OSError:
+                    pass
                 try:
                     sock.close()
                 except OSError:
@@ -318,9 +353,9 @@ class SdkClient:
     # -- Login ------------------------------------------------------------
     def login(self):
         with self._lock:
-            return self._login_unlocked()
+            return self._login_unlocked(with_init=True)
 
-    def _login_unlocked(self):
+    def _login_unlocked(self, with_init=False):
         """Login 1 (RSA-Key) und Login 2 (Passwort), je auf eigener Verbindung.
 
         Die Kamera quittiert schon Login 1 mit ihrer Seriennummer, die Session
@@ -328,8 +363,10 @@ class SdkClient:
         bestaetigt und trotzdem nicht ausgefuehrt. Erst Login 2 schliesst die
         Authentifizierung ab.
 
-        Die Firmware verwirft sporadisch rund jede sechste Verbindung ohne
-        Antwort - deshalb wird jeder Schritt bis zu dreimal versucht.
+        `with_init` sendet zusaetzlich die Initialisierungssequenz der App
+        (Keepalives, Config, Status). Die braucht die Kamera nur beim
+        Verbindungsaufbau - bei einem Re-Login wuerde sie jeden Befehl um
+        Sekunden verzoegern.
         """
         from cryptography.hazmat.primitives.asymmetric import rsa
         from cryptography.hazmat.primitives import serialization
@@ -375,11 +412,17 @@ class SdkClient:
 
         LOG.info("Login ok, Session 0x%08x", self.session)
         self._logged_in = True
-        # Direkt nach dem Login ein Keepalive (wie die App, eigene Verbindung)
-        try:
-            self._one_shot(self._keepalive_packet(), timeout=4.0)
-        except Exception:  # noqa: BLE001
-            pass
+
+        if with_init:
+            # Nur ein Keepalive wie im funktionierenden Direkttest. Die
+            # vollstaendige App-Sequenz (drei Keepalives, Config, zwei
+            # Statusabfragen) laesst die Kamera anschliessend keine
+            # PTZ-Befehle mehr ausfuehren - trotz Status 1.
+            try:
+                self._one_shot(self._keepalive_packet(0x0011611D), timeout=4.0)
+            except Exception as exc:  # noqa: BLE001
+                LOG.debug("Initialisierung unvollstaendig: %s", exc)
+
         return True
 
     # -- PTZ --------------------------------------------------------------
@@ -387,7 +430,8 @@ class SdkClient:
         body = struct.pack(
             ">IIIIIII", self.session, 0x00010001, 0, 0, 1, value & 0xFFFFFFFF, cmd
         )
-        pkt = struct.pack(">II", 8 + 4 + len(body), MAGIC)
+        # Header = total(4) + magic(4) + seq(4) + typ(4) = 16 Byte
+        pkt = struct.pack(">II", 16 + len(body), MAGIC)
         pkt += struct.pack(">I", self._next_seq())
         pkt += struct.pack(">I", 0x00030203) + body
         return pkt
@@ -410,7 +454,7 @@ class SdkClient:
         body = struct.pack(
             ">IIIIIII", self.session, 0x00010001, 0, 0, 1, preset_cmd, number
         )
-        pkt = struct.pack(">II", 8 + 4 + len(body), MAGIC)
+        pkt = struct.pack(">II", 16 + len(body), MAGIC)
         pkt += struct.pack(">I", self._next_seq())
         pkt += struct.pack(">I", CMD_PRESET) + body
         return pkt
@@ -632,11 +676,17 @@ class State:
         return True
 
     def set_preset(self, token):
-        # Bewusst nicht unterstuetzt: Presets werden in der App angelegt.
-        # Ein SetPreset ueber diese Schnittstelle hat schon einmal
-        # vorhandene Presets ueberschrieben.
-        LOG.warning("SetPreset nicht unterstuetzt - Presets in der App anlegen")
-        return False
+        try:
+            num = int(token)
+        except (TypeError, ValueError):
+            return False
+        with self.lock:
+            self.presets[str(token)] = {
+                "token": str(token), "name": "Preset %s" % token,
+                "pan": self.pan, "tilt": self.tilt, "zoom": self.zoom,
+            }
+        LOG.info("SetPreset %d (ueberschreibt ggf. vorhandenes Preset)", num)
+        return self.sdk.set_preset(num)
 
 
 class Handler(BaseHTTPRequestHandler):
