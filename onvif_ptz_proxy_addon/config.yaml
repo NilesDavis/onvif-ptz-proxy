@@ -1,5 +1,5 @@
 name: "ONVIF PTZ Proxy"
-version: "1.3.0"
+version: "1.3.1"
 slug: "onvif_ptz_proxy"
 description: "ONVIF-PTZ-Proxy fuer Anjoy/Hikvision-OEM-Kameras (reines Python, ohne Hersteller-SDK)"
 arch:
@@ -8,9 +8,12 @@ arch:
   - armv7
 startup: application
 boot: auto
-host_network: true
+host_network: false
+ports:
+  8002/tcp: 8002
 init: false
 options:
+  advertise_host: "10.0.3.1"
   camera_host: "192.168.1.50"
   camera_port: 8000
   camera_user: "admin"
@@ -25,6 +28,7 @@ options:
   log_level: "info"
   retry: true
 schema:
+  advertise_host: str
   camera_host: str
   camera_port: port
   camera_user: str

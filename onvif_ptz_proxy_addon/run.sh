@@ -16,8 +16,12 @@ RETRY=$(python3 -c "import json;print(str(json.load(open('$OPTIONS')).get('retry
 L2=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('login2_packet', ''))")
 IDLE=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('idle_logout', 60))")
 
-ADV=$(hostname -i 2>/dev/null | awk '{print $1}')
-[ -z "$ADV" ] && ADV="0.0.0.0"
+ADV_OPT=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('advertise_host', ''))")
+ADV="$ADV_OPT"
+if [ -z "$ADV" ]; then
+    ADV=$(hostname -i 2>/dev/null | awk '{print $1}')
+    [ -z "$ADV" ] && ADV="0.0.0.0"
+fi
 
 echo "Starte ONVIF-PTZ-Proxy: Kamera $CAM, Listen $LISTEN, min_interval=${MIN}s, heartbeat=${HB}s, timeout=${TIMEOUT}s"
 
