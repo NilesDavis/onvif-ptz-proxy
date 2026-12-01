@@ -654,9 +654,9 @@ class State:
     def stop(self):
         with self.lock:
             self.moving = False
-            if self._stop_timer:
-                self._stop_timer.cancel()
-                self._stop_timer = None
+            # Threads lassen sich nicht abbrechen; der Timer-Thread sendet
+            # seine Stops nach Ablauf erneut, was idempotent ist.
+            self._stop_timer = None
         for cmd in (PAN_LEFT, PAN_RIGHT, TILT_UP, TILT_DOWN, ZOOM_IN, ZOOM_OUT):
             self.sdk.ptz_stop(cmd)
 
