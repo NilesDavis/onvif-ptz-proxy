@@ -550,13 +550,13 @@ class CameraOnvif:
         self.profile = profile
         self.timeout = timeout
 
-    def _soap(self, body, timeout=None):
+    def _soap(self, body, timeout=None, endpoint="/onvif/ptz"):
         import base64
         xml = ('<?xml version="1.0" encoding="UTF-8"?>'
                '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
                '<s:Body>%s</s:Body></s:Envelope>') % body
         req = urllib.request.Request(
-            "http://%s:%d/onvif/ptz" % (self.host, self.port),
+            "http://%s:%d%s" % (self.host, self.port, endpoint),
             data=xml.encode(), method="POST")
         req.add_header("Content-Type", "application/soap+xml; charset=utf-8")
         req.add_header("Authorization", "Basic " + base64.b64encode(
@@ -565,8 +565,47 @@ class CameraOnvif:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
                 return r.read().decode("utf-8", "replace")
         except Exception as exc:  # noqa: BLE001
-            LOG.warning("ONVIF-Preset-Anfrage fehlgeschlagen: %s", exc)
+            LOG.warning("ONVIF-Anfrage %s fehlgeschlagen: %s", endpoint, exc)
             return None
+
+    # -- Imaging (Fokus) ---------------------------------------------------
+    IMG = "http://www.onvif.org/ver20/imaging/wsdl"
+    IMG_EP = "/onvif/Imaging"          # Grossbuchstabe - die Firmware ist da eigen
+    VSRC = "VideoSourceMain"           # Token aus GetVideoSources
+
+    def imaging_settings(self):
+        return self._soap(
+            '<GetImagingSettings xmlns="%s"><VideoSourceToken>%s</VideoSourceToken>'
+            '</GetImagingSettings>' % (self.IMG, self.VSRC),
+            endpoint=self.IMG_EP)
+
+    def imaging_options(self):
+        return self._soap(
+            '<GetOptions xmlns="%s"><VideoSourceToken>%s</VideoSourceToken>'
+            '</GetOptions>' % (self.IMG, self.VSRC),
+            endpoint=self.IMG_EP)
+
+    def set_focus_mode(self, mode):
+        """mode: AUTO oder MANUAL."""
+        return self._soap(
+            '<SetImagingSettings xmlns="%s"><VideoSourceToken>%s</VideoSourceToken>'
+            '<ImagingSettings><Focus><AutoFocusMode>%s</AutoFocusMode></Focus>'
+            '</ImagingSettings></SetImagingSettings>' % (self.IMG, self.VSRC, mode),
+            endpoint=self.IMG_EP) is not None
+
+    def move_focus(self, speed):
+        """Fokus kontinuierlich fahren. speed -1..1 (positiv = fern)."""
+        return self._soap(
+            '<Move xmlns="%s"><VideoSourceToken>%s</VideoSourceToken>'
+            '<Focus><Continuous><Speed>%.2f</Speed></Continuous></Focus>'
+            '</Move>' % (self.IMG, self.VSRC, speed),
+            endpoint=self.IMG_EP) is not None
+
+    def stop_focus(self):
+        return self._soap(
+            '<Stop xmlns="%s"><VideoSourceToken>%s</VideoSourceToken>'
+            '<Focus>true</Focus></Stop>' % (self.IMG, self.VSRC),
+            endpoint=self.IMG_EP) is not None
 
     def get_presets(self):
         resp = self._soap('<GetPresets xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
@@ -731,6 +770,15 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_body()
         state = self.server.state
 
+        # Imaging hat eigene Actions (Move/Stop) - Pfad entscheidet.
+        if self.path.lower().startswith("/onvif/imaging"):
+            try:
+                self._imaging(body, state)
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("Imaging-Fehler: %s", exc)
+                self._fault("Imaging-Fehler")
+            return
+
         action = None
         m = re.search(r"<[\w.\-]*:?Body[^>]*>\s*<([\w.\-]+:)?(\w+)", body)
         if m:
@@ -829,6 +877,85 @@ class Handler(BaseHTTPRequestHandler):
             self._fault(str(exc), 500)
 
     # -- device service ---------------------------------------------------
+    def _imaging(self, body, state):
+        """ONVIF-Imaging: Einstellungen lesen, Fokus fahren."""
+        m = re.search(r"<[\w.\-]*:?Body[^>]*>\s*<([\w.\-]+:)?(\w+)", body)
+        action = m.group(2) if m else None
+        LOG.debug("Imaging-Action: %s", action)
+        IMGNS = "http://www.onvif.org/ver20/imaging/wsdl"
+
+        if action == "GetServiceCapabilities":
+            self._reply(envelope(
+                '<timg:GetServiceCapabilitiesResponse xmlns:timg="%s">'
+                '<timg:Capabilities><timg:ImageStabilization>false</timg:ImageStabilization>'
+                '<timg:Presets>false</timg:Presets></timg:Capabilities>'
+                '</timg:GetServiceCapabilitiesResponse>' % IMGNS))
+            return
+
+        if action == "GetImagingSettings":
+            resp = state.onvif.imaging_settings() if state.onvif else None
+            if not resp:
+                self._fault("Kamera antwortet nicht auf Imaging")
+                return
+            inner = re.search(r"<(?:\w+:)?ImagingSettings[^>]*>.*?</(?:\w+:)?ImagingSettings>",
+                              resp, re.S)
+            payload = inner.group(0) if inner else "<timg:ImagingSettings/>"
+            payload = re.sub(r"<(?:\w+:)?ImagingSettings", "<timg:ImagingSettings", payload)
+            payload = re.sub(r"</(?:\w+:)?ImagingSettings", "</timg:ImagingSettings", payload)
+            # Kind-Elemente ohne Praefix bekommen timg
+            payload = re.sub(r"<(?!/?timg:)(/?)(\w+)", r"<\1timg:\2", payload)
+            self._reply(envelope(
+                '<timg:GetImagingSettingsResponse xmlns:timg="%s">%s'
+                '</timg:GetImagingSettingsResponse>' % (IMGNS, payload)))
+            return
+
+        if action == "SetImagingSettings":
+            mode = re.search(r"<(?:\w+:)?AutoFocusMode>(\w+)<", body)
+            if mode and state.onvif:
+                ok = state.onvif.set_focus_mode(mode.group(1))
+                LOG.info("Fokusmodus auf %s gesetzt: %s", mode.group(1), ok)
+                if not ok:
+                    self._fault("Fokusmodus konnte nicht gesetzt werden")
+                    return
+            self._reply(envelope(
+                '<timg:SetImagingSettingsResponse xmlns:timg="%s"/>' % IMGNS))
+            return
+
+        if action == "GetOptions":
+            resp = state.onvif.imaging_options() if state.onvif else None
+            inner = re.search(r"<(?:\w+:)?ImagingOptions[^>]*>.*?</(?:\w+:)?ImagingOptions>",
+                              resp or "", re.S)
+            payload = inner.group(0) if inner else "<timg:ImagingOptions/>"
+            payload = re.sub(r"<(?:\w+:)?ImagingOptions", "<timg:ImagingOptions", payload)
+            payload = re.sub(r"</(?:\w+:)?ImagingOptions", "</timg:ImagingOptions", payload)
+            payload = re.sub(r"<(?!/?timg:)(/?)(\w+)", r"<\1timg:\2", payload)
+            self._reply(envelope(
+                '<timg:GetOptionsResponse xmlns:timg="%s">%s</timg:GetOptionsResponse>'
+                % (IMGNS, payload)))
+            return
+
+        if action == "Move":
+            speed = 0.0
+            msp = re.search(r"<(?:\w+:)?Speed>([-\d.]+)<", body)
+            if msp:
+                speed = float(msp.group(1))
+            ok = state.onvif.move_focus(speed) if state.onvif else False
+            LOG.info("Fokus fahren speed=%.2f: %s", speed, ok)
+            if not ok:
+                self._fault("Fokusbefehl fehlgeschlagen")
+                return
+            self._reply(envelope('<timg:MoveResponse xmlns:timg="%s"/>' % IMGNS))
+            return
+
+        if action == "Stop":
+            ok = state.onvif.stop_focus() if state.onvif else False
+            LOG.info("Fokus stoppen: %s", ok)
+            self._reply(envelope('<timg:StopResponse xmlns:timg="%s"/>' % IMGNS))
+            return
+
+        LOG.warning("Unbekannte Imaging-Action: %s", action)
+        self._fault("Unbekannte Imaging-Action: %s" % action)
+
     def _system_date(self):
         now = datetime.now(timezone.utc)
         body = (
