@@ -71,7 +71,7 @@ class SdkClient:
         self._timeout = timeout
         self._retry_enabled = retry
         self._min_interval = min_interval
-        self._last_send = 0.0
+        self._last_send = time.monotonic()
         self._busy = 0
         self._cmd_count = 0
         self._refresh_after = 4
