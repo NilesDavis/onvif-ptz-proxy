@@ -14,6 +14,7 @@ SPATH=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('stream_pa
 LEVEL=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('log_level', 'info'))")
 RETRY=$(python3 -c "import json;print(str(json.load(open('$OPTIONS')).get('retry', True)).lower())")
 L2=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('login2_packet', ''))")
+IDLE=$(python3 -c "import json;print(json.load(open('$OPTIONS')).get('idle_logout', 60))")
 
 ADV=$(hostname -i 2>/dev/null | awk '{print $1}')
 [ -z "$ADV" ] && ADV="0.0.0.0"
@@ -29,6 +30,7 @@ exec python3 /app/onvif_ptz_proxy.py \
     --listen 0.0.0.0 \
     --min-interval "$MIN" \
     --heartbeat "$HB" \
+    --idle-logout "$IDLE" \
     --login2-file /data/login2.hex \
     --login2-packet "$L2" \
     --timeout "$TIMEOUT" \

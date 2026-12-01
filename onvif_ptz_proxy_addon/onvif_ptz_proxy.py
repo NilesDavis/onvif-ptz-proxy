@@ -59,7 +59,8 @@ class SdkClient:
     """
 
     def __init__(self, host, port=8000, session=None, min_interval=1.0, heartbeat=0.0,
-                 timeout=6.0, retry=True, login2_file=None, login2_packet=None):
+                 timeout=6.0, retry=True, login2_file=None, login2_packet=None,
+                 idle_logout=60.0):
         self.host = host
         self.port = port
         self.session = session or int.from_bytes(os.urandom(4), "big") | 0x01000000
@@ -75,6 +76,7 @@ class SdkClient:
         self._cmd_count = 0
         self._refresh_after = 4
         self._heartbeat = heartbeat
+        self._idle_logout = idle_logout
         self._logged_in = False
         self._login2 = self._load_login2(login2_file, login2_packet)
         # Die Session aus dem Login-2-Paket uebernehmen: die Kamera bindet die
@@ -84,6 +86,8 @@ class SdkClient:
         self._hb_stop = threading.Event()
         self._hb_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
         self._hb_thread.start()
+        self._idle_thread = threading.Thread(target=self._idle_loop, daemon=True)
+        self._idle_thread.start()
 
     # -- Login-2-Paket ---------------------------------------------------
     @staticmethod
@@ -125,6 +129,29 @@ class SdkClient:
                 + struct.pack(">I", self._next_seq())
                 + struct.pack(">I", 0x00011000) + body)
 
+    def _logout_packet(self):
+        """Logout-Paket der App (32 Byte, Typ 0x00010100).
+
+        Die Kamera erlaubt nur eine Steuer-Session. Ohne dieses Paket bleibt
+        die Session belegt und die App kann sich nicht mehr verbinden.
+        """
+        body = struct.pack(">I", self.session) + struct.pack(">I", 0x00010001) + b"\x00" * 8
+        return (struct.pack(">II", 32, MAGIC)
+                + struct.pack(">I", self._next_seq())
+                + struct.pack(">I", 0x00010100) + body)
+
+    def logout(self):
+        """Gibt die Session bei der Kamera frei."""
+        if not self._logged_in:
+            return True
+        try:
+            self._one_shot(self._logout_packet(), timeout=5.0)
+        except Exception:  # noqa: BLE001
+            pass
+        self._logged_in = False
+        LOG.info("Session freigegeben (Logout)")
+        return True
+
     def _heartbeat_loop(self):
         """Optionaler Keepalive auf eigener Verbindung (0 = aus, Default).
 
@@ -147,6 +174,31 @@ class SdkClient:
 
     def stop_heartbeat(self):
         self._hb_stop.set()
+
+    def _idle_loop(self):
+        """Gibt die Session frei, wenn laenger kein Befehl kam.
+
+        Die Kamera erlaubt nur eine Steuer-Session. Bleibt unsere offen,
+        kann die App sich nicht verbinden - deshalb nach `idle_logout`
+        Sekunden Inaktivitaet ein Logout senden.
+        """
+        if self._idle_logout <= 0:
+            return
+        while not self._hb_stop.is_set():
+            if self._hb_stop.wait(5.0):
+                break
+            with self._lock:
+                if not self._logged_in or self._busy:
+                    continue
+                idle = time.monotonic() - self._last_send
+                if idle < self._idle_logout:
+                    continue
+                try:
+                    self._one_shot(self._logout_packet(), timeout=5.0)
+                    LOG.info("Session nach %.0fs Inaktivitaet freigegeben", idle)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.debug("Logout fehlgeschlagen: %s", exc)
+                self._logged_in = False
 
     # -- Verbindung ------------------------------------------------------
     def _connect(self, timeout=None):
@@ -275,6 +327,9 @@ class SdkClient:
         ist danach aber nicht authentifiziert: PTZ-Befehle werden mit Status 1
         bestaetigt und trotzdem nicht ausgefuehrt. Erst Login 2 schliesst die
         Authentifizierung ab.
+
+        Die Firmware verwirft sporadisch rund jede sechste Verbindung ohne
+        Antwort - deshalb wird jeder Schritt bis zu dreimal versucht.
         """
         from cryptography.hazmat.primitives.asymmetric import rsa
         from cryptography.hazmat.primitives import serialization
@@ -290,7 +345,13 @@ class SdkClient:
         pkt = struct.pack(">II", 8 + 4 + len(body), MAGIC)
         pkt += struct.pack(">I", 0x00000000) + body
 
-        reply = self._one_shot(pkt)
+        reply = None
+        for attempt in range(1, 4):
+            reply = self._one_shot(pkt)
+            if reply and b"MC800S" in reply:
+                break
+            LOG.debug("Login 1 Versuch %d ohne Antwort, neuer Versuch", attempt)
+            time.sleep(0.5)
         if not (reply and b"MC800S" in reply):
             LOG.error("Login 1 fehlgeschlagen: %s", reply.hex() if reply else "keine Antwort")
             return False
@@ -298,7 +359,13 @@ class SdkClient:
         if self._login2 is not None:
             l2 = bytearray(self._login2)
             l2[24:28] = struct.pack(">I", self.session)
-            r2 = self._one_shot(bytes(l2))
+            r2 = None
+            for attempt in range(1, 4):
+                r2 = self._one_shot(bytes(l2))
+                if r2:
+                    break
+                LOG.debug("Login 2 Versuch %d ohne Antwort, neuer Versuch", attempt)
+                time.sleep(0.5)
             if not r2:
                 LOG.error("Login 2 fehlgeschlagen (keine Antwort)")
                 return False
@@ -964,6 +1031,8 @@ def main():
     ap.add_argument("--advertise", default=None, help="Adresse, die im ONVIF-XAddr steht")
     ap.add_argument("--min-interval", type=float, default=1.0,
                     help="Mindestabstand zwischen Befehlen in Sekunden (Default 3.0)")
+    ap.add_argument("--idle-logout", type=float, default=60.0,
+                    help="Sekunden Inaktivitaet bis die Session per Logout freigegeben wird (0 = nie)")
     ap.add_argument("--heartbeat", type=float, default=0.0,
                     help="Periodischer Keepalive in Sekunden (0 = nur einmal nach Login)")
     ap.add_argument("--timeout", type=float, default=6.0,
@@ -984,7 +1053,8 @@ def main():
     )
 
     sdk = SdkClient(args.cam, 8000, None, args.min_interval, args.heartbeat,
-                    args.timeout, args.retry, args.login2_file, args.login2_packet)
+                    args.timeout, args.retry, args.login2_file, args.login2_packet,
+                    args.idle_logout)
     if not sdk.login():
         LOG.error("Login fehlgeschlagen - Proxy startet trotzdem, Befehle schlagen fehl")
 
