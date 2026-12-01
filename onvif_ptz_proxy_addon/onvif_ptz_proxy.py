@@ -1237,7 +1237,12 @@ def main():
 
     advertise = args.advertise or "%s:%d" % (args.listen if args.listen != "0.0.0.0" else "127.0.0.1", args.port)
     server = Server((args.listen, args.port), Handler)
-    server.state = State(sdk, args.cam)
+    # ONVIF-Client fuer Presets und Imaging. Die Kamera braucht fuer
+    # Imaging-Anfragen deutlich laenger als fuer PTZ, daher eigener Timeout.
+    onvif = CameraOnvif(args.cam, port=80, user=args.cam_user,
+                        password=args.cam_password, profile="ptz0",
+                        timeout=max(15.0, args.timeout))
+    server.state = State(sdk, args.cam, onvif)
     server.advertise = advertise
     server.camera_host = args.cam
     server.stream_path = args.stream_path
