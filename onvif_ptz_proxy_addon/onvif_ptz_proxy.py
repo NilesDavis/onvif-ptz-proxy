@@ -25,6 +25,7 @@ import struct
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -327,12 +328,72 @@ def float_tag(xml, name, default=0.0):
         return default
 
 
+class CameraOnvif:
+    """Minimaler ONVIF-Client: Presets direkt an der Kamera (statt SDK-Speicher).
+
+    Die Kamera fuehrt zwei getrennte Preset-Speicher: ONVIF (App/Webinterface)
+    und SDK (Port 8000). Ueber ONVIF gesetzte Presets sind in der App sichtbar,
+    ueber SDK gesetzte nicht. Deshalb werden Preset-Operationen an die
+    ONVIF-Schnittstelle der Kamera durchgereicht.
+    """
+
+    def __init__(self, host, port=80, user="admin", password="", profile="ptz0", timeout=12):
+        self.host = host
+        self.port = port
+        self.user = user
+        self.password = password
+        self.profile = profile
+        self.timeout = timeout
+
+    def _soap(self, body, timeout=None):
+        import base64
+        xml = ('<?xml version="1.0" encoding="UTF-8"?>'
+               '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
+               '<s:Body>%s</s:Body></s:Envelope>') % body
+        req = urllib.request.Request(
+            "http://%s:%d/onvif/ptz" % (self.host, self.port),
+            data=xml.encode(), method="POST")
+        req.add_header("Content-Type", "application/soap+xml; charset=utf-8")
+        req.add_header("Authorization", "Basic " + base64.b64encode(
+            ("%s:%s" % (self.user, self.password)).encode()).decode())
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+                return r.read().decode("utf-8", "replace")
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("ONVIF-Preset-Anfrage fehlgeschlagen: %s", exc)
+            return None
+
+    def get_presets(self):
+        resp = self._soap('<GetPresets xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
+                          '<ProfileToken>%s</ProfileToken></GetPresets>' % self.profile)
+        if not resp:
+            return None
+        out = []
+        for m in re.finditer(r'<(?:\w+:)?Preset\s+token="([^"]*)"[^>]*>(.*?)</(?:\w+:)?Preset>', resp, re.S):
+            token = m.group(1)
+            name = tag(m.group(2), "Name") or ("Preset %s" % token)
+            out.append({"token": token, "name": name})
+        return out
+
+    def goto_preset(self, token):
+        return self._soap('<GotoPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
+                          '<ProfileToken>%s</ProfileToken>'
+                          '<PresetToken>%s</PresetToken></GotoPreset>' % (self.profile, token)) is not None
+
+    def set_preset(self, token, name):
+        return self._soap('<SetPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
+                          '<ProfileToken>%s</ProfileToken>'
+                          '<PresetToken>%s</PresetToken><Name>%s</Name></SetPreset>'
+                          % (self.profile, token, name)) is not None
+
+
 class State:
     """Gemeinsamer Zustand fuer Status und Presets."""
 
-    def __init__(self, sdk, camera_host):
+    def __init__(self, sdk, camera_host, onvif=None):
         self.sdk = sdk
         self.camera_host = camera_host
+        self.onvif = onvif
         self.lock = threading.Lock()
         self.pan = 0.0
         self.tilt = 0.0
@@ -395,6 +456,9 @@ class State:
             self.sdk.ptz_stop(cmd)
 
     def goto_preset(self, token):
+        # Bevorzugt ONVIF: dort liegen die Presets, die auch die App sieht
+        if self.onvif is not None and self.onvif.goto_preset(str(token)):
+            return True
         with self.lock:
             p = self.presets.get(str(token))
         if not p:
@@ -409,6 +473,10 @@ class State:
         return True
 
     def set_preset(self, token):
+        # Bevorzugt ONVIF: sonst landet das Preset im SDK-Speicher (App sieht es nicht)
+        if token is not None and self.onvif is not None:
+            if self.onvif.set_preset(str(token), "Preset %s" % token):
+                return True
         with self.lock:
             if token is None:
                 token = str(max(int(k) for k in self.presets) + 1)
@@ -754,9 +822,15 @@ class Handler(BaseHTTPRequestHandler):
             self._fault("Preset nicht gefunden: %s" % token)
 
     def _get_presets(self, state):
+        # Echte Presets der Kamera (ONVIF-Seite = das, was auch die App sieht)
+        presets = None
+        if state.onvif is not None:
+            presets = state.onvif.get_presets()
+        if not presets:
+            presets = [{"token": k, "name": v["name"]} for k, v in state.presets.items()]
         items = "".join(
             '<tptz:Preset token="%s"><tt:Name>%s</tt:Name></tptz:Preset>' % (p["token"], p["name"])
-            for p in state.presets.values()
+            for p in presets
         )
         self._reply(envelope("<tptz:GetPresetsResponse>%s</tptz:GetPresetsResponse>" % items))
 
@@ -799,6 +873,8 @@ class Server(ThreadingHTTPServer):
 def main():
     ap = argparse.ArgumentParser(description="ONVIF-PTZ-Proxy fuer Anjoy/Hikvision-OEM-Kamera")
     ap.add_argument("--cam", required=True, help="IP der Kamera")
+    ap.add_argument("--cam-user", default="admin", help="Kamera-Benutzer fuer ONVIF-Presets")
+    ap.add_argument("--cam-password", default="", help="Kamera-Passwort fuer ONVIF-Presets")
     ap.add_argument("--listen", default="0.0.0.0", help="Listen-Adresse")
     ap.add_argument("--port", type=int, default=8002, help="Listen-Port")
     ap.add_argument("--advertise", default=None, help="Adresse, die im ONVIF-XAddr steht")
@@ -829,7 +905,8 @@ def main():
 
     advertise = args.advertise or "%s:%d" % (args.listen if args.listen != "0.0.0.0" else "127.0.0.1", args.port)
     server = Server((args.listen, args.port), Handler)
-    server.state = State(sdk, args.cam)
+    onvif = CameraOnvif(args.cam, 80, args.cam_user, args.cam_password)
+    server.state = State(sdk, args.cam, onvif)
     server.advertise = advertise
     server.camera_host = args.cam
     server.stream_path = args.stream_path
