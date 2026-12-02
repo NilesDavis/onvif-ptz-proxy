@@ -665,16 +665,9 @@ class State:
             with self.lock:
                 self.moving = False
             return True
-        # Start synchron: nur so kann ein Kamera-Fehler gemeldet werden
-        started = False
-        for cmd in cmds:
-            if self.sdk.ptz_start(cmd):
-                started = True
-        if not started:
-            with self.lock:
-                self.moving = False
-            return False
-
+        # WICHTIG: Der Stop-Timer MUSS vor dem Startbefehl laufen.
+        # sdk.ptz_start() blockiert bis zum Timeout (bis 6 s) - startet man
+        # den Timer danach, faehrt die Kamera entsprechend zu weit.
         def stopper():
             time.sleep(duration)
             for cmd in cmds:
@@ -684,6 +677,16 @@ class State:
         self._stop_timer = threading.Thread(target=stopper)
         self._stop_timer.daemon = True
         self._stop_timer.start()
+
+        # Start synchron: nur so kann ein Kamera-Fehler gemeldet werden
+        started = False
+        for cmd in cmds:
+            if self.sdk.ptz_start(cmd):
+                started = True
+        if not started:
+            with self.lock:
+                self.moving = False
+            return False
         return True
 
     def _done(self):
