@@ -722,19 +722,19 @@ class State:
             self.sdk.ptz_stop(cmd)
 
     def goto_preset(self, token):
-        # Presets liegen im SDK-Speicher (dort legt auch die App sie an)
-        with self.lock:
-            p = self.presets.get(str(token))
-        if not p:
+        """Preset direkt per SDK anfahren.
+
+        Bewusst OHNE Lookup in self.presets: die Kamera kennt ihre Presets
+        selbst - auch die, die nie ueber den Proxy angelegt wurden (z.B.
+        die von der Hersteller-App oder per SDK gesetzten). Der frueher hier
+        stehende Lookup fuehrte dazu, dass solche Presets stillschweigend
+        nicht angefahren wurden, der Aufrufer aber HTTP 200 sah.
+        """
+        try:
+            num = int(token)
+        except (TypeError, ValueError):
             return False
-        ok = self.sdk.goto_preset(int(p["token"]))
-        if not ok:
-            return False
-        with self.lock:
-            self.pan = p["pan"]
-            self.tilt = p["tilt"]
-            self.zoom = p["zoom"]
-        return True
+        return self.sdk.goto_preset(num)
 
     def set_preset(self, token):
         try:
