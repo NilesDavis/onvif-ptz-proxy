@@ -448,7 +448,11 @@ class SdkClient:
            laufenden Startbefehl warten und erst nach dessen Timeout
            (6 s) zum Zug kommen. Die Kamera faehrt dann viel zu weit.
         """
-        return self._one_shot(self.ptz_packet(-(command + 1)), expect_reply=False)
+        # Trotzdem kurz auf eine Antwort warten (300 ms) und die Verbindung
+        # regulaer schliessen: ein sofortiges RST direkt nach dem Senden
+        # scheint die Kamera dazu zu bringen, die Session zu verwerfen.
+        return self._one_shot(self.ptz_packet(-(command + 1)),
+                              expect_reply=True, timeout=0.3)
 
     def ptz_move(self, command, duration):
         """Start, warten, Stop."""
