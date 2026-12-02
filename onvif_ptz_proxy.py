@@ -440,8 +440,12 @@ class SdkClient:
         return self._send(self.ptz_packet(command))
 
     def ptz_stop(self, command):
-        """Stop-Code ist immer -(command+1)."""
-        return self._send(self.ptz_packet(-(command + 1)))
+        """Stop-Code ist immer -(command+1).
+
+        Die Kamera quittiert Stop NICHT - deshalb expect_reply=False,
+        sonst laeuft jeder Stop in den 6-Sekunden-Timeout.
+        """
+        return self._send(self.ptz_packet(-(command + 1)), expect_reply=False)
 
     def ptz_move(self, command, duration):
         """Start, warten, Stop."""
