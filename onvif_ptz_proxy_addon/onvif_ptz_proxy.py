@@ -442,10 +442,13 @@ class SdkClient:
     def ptz_stop(self, command):
         """Stop-Code ist immer -(command+1).
 
-        Die Kamera quittiert Stop NICHT - deshalb expect_reply=False,
-        sonst laeuft jeder Stop in den 6-Sekunden-Timeout.
+        Zwei Gruende, warum hier _one_shot statt _send verwendet wird:
+        1. Die Kamera quittiert Stop NICHT (kein Warten auf Antwort).
+        2. _send haelt das Lock - der Stop-Thread wuerde auf den noch
+           laufenden Startbefehl warten und erst nach dessen Timeout
+           (6 s) zum Zug kommen. Die Kamera faehrt dann viel zu weit.
         """
-        return self._send(self.ptz_packet(-(command + 1)), expect_reply=False)
+        return self._one_shot(self.ptz_packet(-(command + 1)), expect_reply=False)
 
     def ptz_move(self, command, duration):
         """Start, warten, Stop."""
