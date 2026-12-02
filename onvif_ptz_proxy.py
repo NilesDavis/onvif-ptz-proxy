@@ -455,9 +455,17 @@ class SdkClient:
                               expect_reply=True, timeout=0.3)
 
     def ptz_move(self, command, duration):
-        """Start, warten, Stop."""
+        """Start, warten, Stop - Dauer ab dem Sendebefehl gemessen.
+
+        ptz_start blockiert bis zur Antwort der Kamera (knapp ueber 1 s).
+        Wird danach noch die volle Dauer gewartet, faehrt die Kamera
+        deutlich weiter als angefordert.
+        """
+        t0 = time.monotonic()
         self.ptz_start(command)
-        time.sleep(max(0.0, duration))
+        remaining = duration - (time.monotonic() - t0)
+        if remaining > 0:
+            time.sleep(remaining)
         self.ptz_stop(command)
 
     def preset_packet(self, number, preset_cmd=39):
