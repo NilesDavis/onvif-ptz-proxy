@@ -720,12 +720,21 @@ class CameraOnvif:
                           timeout=2.0) is not None
 
     def stop(self, pan_tilt=True, zoom=True):
-        return self._soap('<Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
+        """Anhalten ueber Velocity 0.
+
+        Der ONVIF-Befehl <Stop> wird von dieser Firmware quittiert, aber
+        nicht ausgefuehrt - die Kamera dreht dann weiter. Ein
+        ContinuousMove mit Geschwindigkeit 0 stoppt sie zuverlaessig
+        (am 03.12.2026 gemessen: MAD 59 -> 1,8).
+        """
+        return self._soap('<ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
                           '<ProfileToken>%s</ProfileToken>'
-                          '<PanTilt>%s</PanTilt><Zoom>%s</Zoom></Stop>'
-                          % (self.profile, str(pan_tilt).lower(),
-                             str(zoom).lower()),
-                          timeout=10.0, no_reply=True) is not None
+                          '<Velocity><PanTilt x="0.0" y="0.0" '
+                          'xmlns="http://www.onvif.org/ver10/schema"/>'
+                          '<Zoom x="0.0" xmlns="http://www.onvif.org/ver10/schema"/>'
+                          '</Velocity><Timeout>PT0.1S</Timeout></ContinuousMove>'
+                          % self.profile,
+                          timeout=5.0) is not None
 
 
 class State:
