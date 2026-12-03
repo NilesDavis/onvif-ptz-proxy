@@ -570,22 +570,45 @@ class CameraOnvif:
         self.timeout = timeout
 
     def _soap(self, body, timeout=None, endpoint="/onvif/ptz"):
+        """SOAP per http.client - bewusst NICHT urllib.
+
+        urllib.request respektiert HTTP_PROXY/ALL_PROXY aus der Umgebung.
+        In Containern ist das oft gesetzt und die Anfrage an die Kamera
+        laeuft dann in einen Timeout, obwohl die Kamera direkt erreichbar
+        ist. http.client geht immer direkt raus.
+        """
         import base64
+        import http.client
         xml = ('<?xml version="1.0" encoding="UTF-8"?>'
                '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
                '<s:Body>%s</s:Body></s:Envelope>') % body
-        req = urllib.request.Request(
-            "http://%s:%d%s" % (self.host, self.port, endpoint),
-            data=xml.encode(), method="POST")
-        req.add_header("Content-Type", "application/soap+xml; charset=utf-8")
-        req.add_header("Authorization", "Basic " + base64.b64encode(
-            ("%s:%s" % (self.user, self.password)).encode()).decode())
+        auth = base64.b64encode(
+            ("%s:%s" % (self.user, self.password)).encode()).decode()
+        headers = {
+            "Content-Type": "application/soap+xml; charset=utf-8",
+            "Authorization": "Basic " + auth,
+            "Connection": "close",
+        }
+        eff_timeout = timeout or self.timeout
+        t0 = time.monotonic()
+        conn = None
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
-                return r.read().decode("utf-8", "replace")
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
+            conn.request("POST", endpoint, body=xml.encode(), headers=headers)
+            resp = conn.getresponse()
+            data = resp.read().decode("utf-8", "replace")
+            LOG.debug("SOAP %s -> %d in %.2fs", endpoint, resp.status, time.monotonic() - t0)
+            return data
         except Exception as exc:  # noqa: BLE001
-            LOG.warning("ONVIF-Anfrage %s fehlgeschlagen: %s", endpoint, exc)
+            LOG.warning("ONVIF-Anfrage %s fehlgeschlagen nach %.1fs: %s",
+                        endpoint, time.monotonic() - t0, exc)
             return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     # -- Imaging (Fokus) ---------------------------------------------------
     IMG = "http://www.onvif.org/ver20/imaging/wsdl"
@@ -639,9 +662,12 @@ class CameraOnvif:
         return out
 
     def goto_preset(self, token):
+        # Die Kamera antwortet erst, wenn sie die Position erreicht hat -
+        # bei weiter Fahrt ueber 60 s. Daher eigener, langer Timeout.
         return self._soap('<GotoPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
                           '<ProfileToken>%s</ProfileToken>'
-                          '<PresetToken>%s</PresetToken></GotoPreset>' % (self.profile, token)) is not None
+                          '<PresetToken>%s</PresetToken></GotoPreset>' % (self.profile, token),
+                          timeout=max(self.timeout, 90.0)) is not None
 
     def set_preset(self, token, name):
         return self._soap('<SetPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
@@ -1317,7 +1343,7 @@ def main():
     # Imaging-Anfragen deutlich laenger als fuer PTZ, daher eigener Timeout.
     onvif = CameraOnvif(args.cam, port=80, user=args.cam_user,
                         password=args.cam_password, profile="Profile_1",
-                        timeout=max(15.0, args.timeout))
+                        timeout=max(90.0, args.timeout))
     server.state = State(sdk, args.cam, onvif)
     server.advertise = advertise
     server.camera_host = args.cam
