@@ -717,7 +717,7 @@ class CameraOnvif:
                           '<ProfileToken>%s</ProfileToken><Velocity>%s</Velocity>'
                           '<Timeout>PT%.2fS</Timeout></ContinuousMove>'
                           % (self.profile, "".join(parts), max(0.05, duration)),
-                          timeout=4.0) is not None
+                          timeout=2.0) is not None
 
     def stop(self, pan_tilt=True, zoom=True):
         return self._soap('<Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
