@@ -1,5 +1,5 @@
 name: "ONVIF PTZ Proxy"
-version: "1.5.8"
+version: "1.5.9"
 slug: "onvif_ptz_proxy"
 description: "ONVIF-PTZ-Proxy fuer Anjoy/Hikvision-OEM-Kameras (reines Python, ohne Hersteller-SDK)"
 arch:

@@ -722,18 +722,26 @@ class State:
             self.sdk.ptz_stop(cmd)
 
     def goto_preset(self, token):
-        """Preset direkt per SDK anfahren.
+        """Preset anfahren - bevorzugt ueber ONVIF.
 
-        Bewusst OHNE Lookup in self.presets: die Kamera kennt ihre Presets
-        selbst - auch die, die nie ueber den Proxy angelegt wurden (z.B.
-        die von der Hersteller-App oder per SDK gesetzten). Der frueher hier
-        stehende Lookup fuehrte dazu, dass solche Presets stillschweigend
-        nicht angefahren wurden, der Aufrufer aber HTTP 200 sah.
+        Zwei Gruende:
+        1. Der SDK-Weg (0x00030200, cmd=39) fuehrt bei dieser Firmware dazu,
+           dass die Kamera die Session verwirft. Danach loggt der Proxy vor
+           jedem weiteren Befehl neu ein und die Aktionen laufen ins Leere.
+        2. Die Hersteller-App fahrt Presets ebenfalls ueber ONVIF an.
+        SDK bleibt als Fallback, falls kein ONVIF-Client verfuegbar ist.
         """
         try:
             num = int(token)
         except (TypeError, ValueError):
             return False
+        if self.onvif is not None:
+            try:
+                if self.onvif.goto_preset(str(num)):
+                    return True
+                LOG.warning("ONVIF-GotoPreset %d ohne Erfolg, versuche SDK", num)
+            except Exception as exc:
+                LOG.warning("ONVIF-GotoPreset %d fehlgeschlagen: %s", num, exc)
         return self.sdk.goto_preset(num)
 
     def set_preset(self, token):
