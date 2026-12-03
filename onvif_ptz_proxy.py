@@ -569,7 +569,7 @@ class CameraOnvif:
         self.profile = profile
         self.timeout = timeout
 
-    def _soap(self, body, timeout=None, endpoint="/onvif/ptz"):
+    def _soap(self, body, timeout=None, endpoint="/onvif/ptz", no_reply=False):
         """SOAP per http.client - bewusst NICHT urllib.
 
         urllib.request respektiert HTTP_PROXY/ALL_PROXY aus der Umgebung.
@@ -595,6 +595,14 @@ class CameraOnvif:
         try:
             conn = http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
             conn.request("POST", endpoint, body=xml.encode(), headers=headers)
+            if no_reply:
+                # ContinuousMove/Stop: die Kamera antwortet oft erst, wenn die
+                # Fahrt vorbei ist. Nicht darauf warten - sonst blockiert der
+                # Aufruf genau so lange wie die Fahrt.
+                time.sleep(0.08)
+                LOG.debug("SOAP %s gesendet (ohne Antwort) in %.2fs",
+                          endpoint, time.monotonic() - t0)
+                return ""
             resp = conn.getresponse()
             data = resp.read().decode("utf-8", "replace")
             LOG.debug("SOAP %s -> %d in %.2fs", endpoint, resp.status, time.monotonic() - t0)
@@ -673,7 +681,8 @@ class CameraOnvif:
         return self._soap('<SetPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
                           '<ProfileToken>%s</ProfileToken>'
                           '<PresetToken>%s</PresetToken><Name>%s</Name></SetPreset>'
-                          % (self.profile, token, name)) is not None
+                          % (self.profile, token, name),
+                          timeout=30.0) is not None
 
     # -- Bewegung ----------------------------------------------------------
     def continuous_move(self, pan, tilt, zoom, duration):
@@ -690,14 +699,15 @@ class CameraOnvif:
                           '<ProfileToken>%s</ProfileToken><Velocity>%s</Velocity>'
                           '<Timeout>PT%.2fS</Timeout></ContinuousMove>'
                           % (self.profile, "".join(parts), max(0.05, duration)),
-                          timeout=max(self.timeout, duration + 10.0)) is not None
+                          timeout=10.0, no_reply=True) is not None
 
     def stop(self, pan_tilt=True, zoom=True):
         return self._soap('<Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
                           '<ProfileToken>%s</ProfileToken>'
                           '<PanTilt>%s</PanTilt><Zoom>%s</Zoom></Stop>'
                           % (self.profile, str(pan_tilt).lower(),
-                             str(zoom).lower())) is not None
+                             str(zoom).lower()),
+                          timeout=10.0, no_reply=True) is not None
 
 
 class State:
@@ -1343,7 +1353,7 @@ def main():
     # Imaging-Anfragen deutlich laenger als fuer PTZ, daher eigener Timeout.
     onvif = CameraOnvif(args.cam, port=80, user=args.cam_user,
                         password=args.cam_password, profile="Profile_1",
-                        timeout=max(90.0, args.timeout))
+                        timeout=max(15.0, args.timeout))
     server.state = State(sdk, args.cam, onvif)
     server.advertise = advertise
     server.camera_host = args.cam
