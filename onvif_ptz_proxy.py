@@ -561,7 +561,7 @@ class CameraOnvif:
     ONVIF-Schnittstelle der Kamera durchgereicht.
     """
 
-    def __init__(self, host, port=80, user="admin", password="", profile="ptz0", timeout=12):
+    def __init__(self, host, port=80, user="admin", password="", profile="Profile_1", timeout=12):
         self.host = host
         self.port = port
         self.user = user
@@ -649,6 +649,30 @@ class CameraOnvif:
                           '<PresetToken>%s</PresetToken><Name>%s</Name></SetPreset>'
                           % (self.profile, token, name)) is not None
 
+    # -- Bewegung ----------------------------------------------------------
+    def continuous_move(self, pan, tilt, zoom, duration):
+        """ContinuousMove mit Timeout - die Kamera stoppt danach selbst."""
+        parts = []
+        if abs(pan) > 0.01 or abs(tilt) > 0.01:
+            parts.append('<PanTilt x="%.3f" y="%.3f" xmlns="http://www.onvif.org/ver10/schema"/>'
+                         % (pan, tilt))
+        if abs(zoom) > 0.01:
+            parts.append('<Zoom x="%.3f" xmlns="http://www.onvif.org/ver10/schema"/>' % zoom)
+        if not parts:
+            return True
+        return self._soap('<ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
+                          '<ProfileToken>%s</ProfileToken><Velocity>%s</Velocity>'
+                          '<Timeout>PT%.2fS</Timeout></ContinuousMove>'
+                          % (self.profile, "".join(parts), max(0.05, duration)),
+                          timeout=max(self.timeout, duration + 10.0)) is not None
+
+    def stop(self, pan_tilt=True, zoom=True):
+        return self._soap('<Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
+                          '<ProfileToken>%s</ProfileToken>'
+                          '<PanTilt>%s</PanTilt><Zoom>%s</Zoom></Stop>'
+                          % (self.profile, str(pan_tilt).lower(),
+                             str(zoom).lower())) is not None
+
 
 class State:
     """Gemeinsamer Zustand fuer Status und Presets."""
@@ -684,28 +708,33 @@ class State:
             with self.lock:
                 self.moving = False
             return True
-        # WICHTIG: Der Stop-Timer MUSS vor dem Startbefehl laufen.
-        # sdk.ptz_start() blockiert bis zum Timeout (bis 6 s) - startet man
-        # den Timer danach, faehrt die Kamera entsprechend zu weit.
+        # Ueber ONVIF: kein SDK-Login mehr, damit die eine erlaubte
+        # Steuer-Session frei bleibt. continuous_move blockiert bis zur
+        # Antwort der Kamera, deshalb wird die Zeit ab dem Sendebefehl
+        # gemessen und nur der Rest gewartet.
+        if self.onvif is None:
+            with self.lock:
+                self.moving = False
+            return False
+        t0 = time.monotonic()
+        ok = self.onvif.continuous_move(pan, tilt, zoom, duration)
+        if not ok:
+            with self.lock:
+                self.moving = False
+            return False
+        remaining = duration - (time.monotonic() - t0)
+
         def stopper():
-            time.sleep(duration)
-            for cmd in cmds:
-                self.sdk.ptz_stop(cmd)
+            if remaining > 0:
+                time.sleep(remaining)
+            # Sicherheitsnetz: Timeout der Kamera greift, aber ein expliziter
+            # Stop haelt die Position exakt.
+            self.onvif.stop(True, True)
             self._done()
 
         self._stop_timer = threading.Thread(target=stopper)
         self._stop_timer.daemon = True
         self._stop_timer.start()
-
-        # Start synchron: nur so kann ein Kamera-Fehler gemeldet werden
-        started = False
-        for cmd in cmds:
-            if self.sdk.ptz_start(cmd):
-                started = True
-        if not started:
-            with self.lock:
-                self.moving = False
-            return False
         return True
 
     def _done(self):
@@ -718,8 +747,8 @@ class State:
             # Threads lassen sich nicht abbrechen; der Timer-Thread sendet
             # seine Stops nach Ablauf erneut, was idempotent ist.
             self._stop_timer = None
-        for cmd in (PAN_LEFT, PAN_RIGHT, TILT_UP, TILT_DOWN, ZOOM_IN, ZOOM_OUT):
-            self.sdk.ptz_stop(cmd)
+        if self.onvif is not None:
+            self.onvif.stop(True, True)
 
     def goto_preset(self, token):
         """Preset anfahren - bevorzugt ueber ONVIF.
@@ -735,14 +764,16 @@ class State:
             num = int(token)
         except (TypeError, ValueError):
             return False
-        if self.onvif is not None:
-            try:
-                if self.onvif.goto_preset(str(num)):
-                    return True
-                LOG.warning("ONVIF-GotoPreset %d ohne Erfolg, versuche SDK", num)
-            except Exception as exc:
-                LOG.warning("ONVIF-GotoPreset %d fehlgeschlagen: %s", num, exc)
-        return self.sdk.goto_preset(num)
+        if self.onvif is None:
+            LOG.error("GotoPreset %d: kein ONVIF-Client konfiguriert", num)
+            return False
+        try:
+            if self.onvif.goto_preset(str(num)):
+                return True
+            LOG.warning("ONVIF-GotoPreset %d ohne Erfolg", num)
+        except Exception as exc:
+            LOG.warning("ONVIF-GotoPreset %d fehlgeschlagen: %s", num, exc)
+        return False
 
     def set_preset(self, token):
         try:
@@ -759,14 +790,16 @@ class State:
         # Kamera zwar quittiert, aber die Position nicht uebernommen - solche
         # Presets sind spaeter nicht anfahrbar. Ueber ONVIF gesetzte Presets
         # funktionieren dagegen (so macht es auch die Hersteller-App).
-        if self.onvif is not None:
-            try:
-                if self.onvif.set_preset(str(num), "Preset %d" % num):
-                    return True
-                LOG.warning("ONVIF-SetPreset %d ohne Erfolg, versuche SDK", num)
-            except Exception as exc:
-                LOG.warning("ONVIF-SetPreset %d fehlgeschlagen: %s", num, exc)
-        return self.sdk.set_preset(num)
+        if self.onvif is None:
+            LOG.error("SetPreset %d: kein ONVIF-Client konfiguriert", num)
+            return False
+        try:
+            if self.onvif.set_preset(str(num), "Preset %d" % num):
+                return True
+            LOG.warning("ONVIF-SetPreset %d ohne Erfolg", num)
+        except Exception as exc:
+            LOG.warning("ONVIF-SetPreset %d fehlgeschlagen: %s", num, exc)
+        return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1273,15 +1306,17 @@ def main():
     sdk = SdkClient(args.cam, 8000, None, args.min_interval, args.heartbeat,
                     args.timeout, args.retry, args.login2_file, args.login2_packet,
                     args.idle_logout)
-    if not sdk.login():
-        LOG.error("Login fehlgeschlagen - Proxy startet trotzdem, Befehle schlagen fehl")
+    # Kein SDK-Login mehr: Die Kamera erlaubt nur EINE Steuer-Session. Haelt
+    # der Proxy sie ueber Port 8000, blockiert sie die ONVIF-Aufrufe (die
+    # Kamera antwortet dann gar nicht und alles laeuft in Timeouts).
+    LOG.info("SDK-Login uebersprungen - Steuerung laeuft komplett ueber ONVIF")
 
     advertise = args.advertise or "%s:%d" % (args.listen if args.listen != "0.0.0.0" else "127.0.0.1", args.port)
     server = Server((args.listen, args.port), Handler)
     # ONVIF-Client fuer Presets und Imaging. Die Kamera braucht fuer
     # Imaging-Anfragen deutlich laenger als fuer PTZ, daher eigener Timeout.
     onvif = CameraOnvif(args.cam, port=80, user=args.cam_user,
-                        password=args.cam_password, profile="ptz0",
+                        password=args.cam_password, profile="Profile_1",
                         timeout=max(15.0, args.timeout))
     server.state = State(sdk, args.cam, onvif)
     server.advertise = advertise
