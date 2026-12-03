@@ -747,6 +747,17 @@ class State:
                 "pan": self.pan, "tilt": self.tilt, "zoom": self.zoom,
             }
         LOG.info("SetPreset %d (ueberschreibt ggf. vorhandenes Preset)", num)
+        # Wichtig: ueber ONVIF speichern. Das SDK-Preset (cmd=8) wird von der
+        # Kamera zwar quittiert, aber die Position nicht uebernommen - solche
+        # Presets sind spaeter nicht anfahrbar. Ueber ONVIF gesetzte Presets
+        # funktionieren dagegen (so macht es auch die Hersteller-App).
+        if self.onvif is not None:
+            try:
+                if self.onvif.set_preset(str(num), "Preset %d" % num):
+                    return True
+                LOG.warning("ONVIF-SetPreset %d ohne Erfolg, versuche SDK", num)
+            except Exception as exc:
+                LOG.warning("ONVIF-SetPreset %d fehlgeschlagen: %s", num, exc)
         return self.sdk.set_preset(num)
 
 
