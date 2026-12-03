@@ -593,16 +593,34 @@ class CameraOnvif:
         t0 = time.monotonic()
         conn = None
         try:
+            if no_reply:
+                # ContinuousMove/Stop: roher Socket statt http.client.
+                # Die Kamera laesst Stop-Anfragen waehrend einer Fahrt
+                # haengen - http.client wartet dann bis zum Timeout und
+                # blockiert den ganzen Proxy. Hier wird nur gesendet.
+                import socket as _socket
+                payload = xml.encode()
+                head = ("POST %s HTTP/1.1\r\nHost: %s\r\n"
+                        "Content-Type: application/soap+xml; charset=utf-8\r\n"
+                        "Authorization: Basic %s\r\nContent-Length: %d\r\n"
+                        "Connection: close\r\n\r\n"
+                        % (endpoint, self.host, auth, len(payload)))
+                sock = None
+                try:
+                    sock = _socket.create_connection((self.host, self.port), timeout=3.0)
+                    sock.sendall(head.encode() + payload)
+                    time.sleep(0.08)
+                    LOG.debug("SOAP %s gesendet (ohne Antwort) in %.2fs",
+                              endpoint, time.monotonic() - t0)
+                    return ""
+                finally:
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
             conn = http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
             conn.request("POST", endpoint, body=xml.encode(), headers=headers)
-            if no_reply:
-                # ContinuousMove/Stop: die Kamera antwortet oft erst, wenn die
-                # Fahrt vorbei ist. Nicht darauf warten - sonst blockiert der
-                # Aufruf genau so lange wie die Fahrt.
-                time.sleep(0.08)
-                LOG.debug("SOAP %s gesendet (ohne Antwort) in %.2fs",
-                          endpoint, time.monotonic() - t0)
-                return ""
             resp = conn.getresponse()
             data = resp.read().decode("utf-8", "replace")
             LOG.debug("SOAP %s -> %d in %.2fs", endpoint, resp.status, time.monotonic() - t0)
