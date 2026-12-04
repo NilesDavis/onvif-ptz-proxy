@@ -1,5 +1,5 @@
 name: "ONVIF PTZ Proxy"
-version: "2.1.0"
+version: "2.2.0"
 slug: "onvif_ptz_proxy"
 description: "ONVIF-PTZ-Proxy fuer Anjoy/Hikvision-OEM-Kameras (reines Python, ohne Hersteller-SDK)"
 arch:
@@ -19,9 +19,9 @@ options:
   camera_user: "admin"
   camera_password: ""
   listen_port: 8002
-  min_interval: 1.0
+  min_interval: 0.15
   heartbeat: 0.0
-  idle_logout: 60
+  idle_logout: 10
   timeout: 6.0
   stream_path: "/Streaming/Channels/101"
   login2_packet: ""
@@ -34,7 +34,7 @@ schema:
   camera_user: str
   camera_password: password
   listen_port: port
-  min_interval: float(0.5,10)
+  min_interval: float(0,10)
   heartbeat: float(0,60)
   idle_logout: int(0,600)
   timeout: float(1,20)

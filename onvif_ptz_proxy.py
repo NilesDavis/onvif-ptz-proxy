@@ -40,6 +40,30 @@ MAGIC = 0x5A000000
 CMD_PTZ = 6
 CMD_PRESET = 0x00030200
 
+# Init-Sequenz der App (app_preset19.pcap). Ohne diese Pakete wirkt SetPreset nicht.
+INIT_KA3 = '000000245a0000002325d7ca0001100001add70a00010001000000000000000000000001'
+INIT_CFG = '000000245a000002ad87447c0002023201add70a00010001000000000000000100000001'
+INIT_ST1 = ('000000305a0000001dcaa99600020c0401add70a000100010000000000000000'
+            '00000010010000000000000000000000')
+INIT_ST2 = '000000245a00000078860d060009010001add70a00010001000000000000000000000001'
+
+# Bewegungskalibrierung (gemessen 04.12.2026, 49 Messpunkte je Achse)
+X_GRAD_PRO_S = 19.30       # Pan
+Y_GRAD_PRO_S = 15.90       # Tilt
+ANLAUF_S = 0.65            # Beschleunigungsphase vor linearer Geschwindigkeit
+BEFEHL_OFFSET_S = 0.082    # 2x 40 ms Halten + Netz, wird von der Sollzeit abgezogen
+MIN_INTERVALL_S = 0.15     # Mindestabstand zwischen SDK-Befehlen
+Y_MAX = 105.0              # Tilt-Bereich: Nadir(0) bis oberer Anschlag(105)
+
+# GotoPreset faehrt mit eigener, langsamerer Geschwindigkeit (~6,4 Grad/s).
+# Grob gemessen (+-15 %), daher 30 % Reserve. Ohne bekannte Distanz: Fallback.
+GOTO_GRAD_PRO_S = 6.40
+GOTO_RESERVE = 1.30
+GOTO_FALLBACK_S = 40.0
+# Wartezeit zwischen GotoPreset und SetPreset beim Speichern (die Kamera
+# muss die Zielposition erreicht haben, bevor sie speichert).
+GOTO_ANFAHRT_S = 12.0
+
 # ONVIF -> SDK Befehlscodes
 PAN_LEFT, PAN_RIGHT = 23, 24
 TILT_UP, TILT_DOWN = 21, 22
@@ -58,7 +82,7 @@ class SdkClient:
     OEM-Firmware und blockiert den Proxy selbst.
     """
 
-    def __init__(self, host, port=8000, session=None, min_interval=1.0, heartbeat=0.0,
+    def __init__(self, host, port=8000, session=None, min_interval=0.15, heartbeat=0.0,
                  timeout=6.0, retry=True, login2_file=None, login2_packet=None,
                  idle_logout=60.0):
         self.host = host
@@ -274,10 +298,15 @@ class SdkClient:
         """
         timeout = self._timeout if timeout is None else timeout
         sock = None
+        _t0 = time.monotonic()
         try:
             sock = socket.create_connection((self.host, self.port), timeout=timeout)
+            _t_conn = time.monotonic() - _t0
             sock.sendall(payload)
+            _t_send = time.monotonic() - _t0
             time.sleep(hold)
+            LOG.info("_one_shot: connect %.3f send %.3f (expect_reply=%s)",
+                     _t_conn, _t_send, expect_reply)
             LOG.debug("SEND %d B: %s", len(payload), payload.hex())
             if not expect_reply:
                 return b""
@@ -289,15 +318,19 @@ class SdkClient:
             return None
         finally:
             if sock is not None:
+                _tc = time.monotonic()
                 try:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
                                     struct.pack("ii", 1, 0))
                 except OSError:
                     pass
+                _ts = time.monotonic()
                 try:
                     sock.close()
                 except OSError:
                     pass
+                _td = time.monotonic() - _tc
+                LOG.info("_one_shot: ende nach %.3f s (close %.3f s)", time.monotonic() - _t0, _td)
 
     def _recv_exact(self, n, timeout):
         buf = self._buffer
@@ -337,7 +370,8 @@ class SdkClient:
                     if not self._login_unlocked():
                         return None
                 reply = self._one_shot(payload, timeout, expect_reply)
-                if reply is None and _retry and self._retry_enabled:
+                # Kein Re-Login, wenn gar keine Antwort erwartet wird (Stop)
+                if reply is None and expect_reply and _retry and self._retry_enabled:
                     LOG.info("Versuche erneuten Login ...")
                     if self._login_unlocked():
                         reply = self._one_shot(payload, timeout, expect_reply)
@@ -414,14 +448,14 @@ class SdkClient:
         self._logged_in = True
 
         if with_init:
-            # Nur ein Keepalive wie im funktionierenden Direkttest. Die
-            # vollstaendige App-Sequenz (drei Keepalives, Config, zwei
-            # Statusabfragen) laesst die Kamera anschliessend keine
-            # PTZ-Befehle mehr ausfuehren - trotz Status 1.
-            try:
-                self._one_shot(self._keepalive_packet(0x0011611D), timeout=4.0)
-            except Exception as exc:  # noqa: BLE001
-                LOG.debug("Initialisierung unvollstaendig: %s", exc)
+            # Vollstaendige App-Sequenz (aus app_preset19.pcap, 04.12.2026).
+            # Ohne Keepalive 3 und die Config wirkt SetPreset nicht: Die Kamera
+            # quittiert es mit Status 1, speichert aber nichts.
+            for hexstr in (INIT_KA3, INIT_CFG, INIT_ST1, INIT_ST2):
+                try:
+                    self._one_shot(bytes.fromhex(hexstr), timeout=8.0)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.debug("Initialisierung unvollstaendig: %s", exc)
 
         return True
 
@@ -442,31 +476,23 @@ class SdkClient:
     def ptz_stop(self, command):
         """Stop-Code ist immer -(command+1).
 
-        Zwei Gruende, warum hier _one_shot statt _send verwendet wird:
-        1. Die Kamera quittiert Stop NICHT (kein Warten auf Antwort).
-        2. _send haelt das Lock - der Stop-Thread wuerde auf den noch
-           laufenden Startbefehl warten und erst nach dessen Timeout
-           (6 s) zum Zug kommen. Die Kamera faehrt dann viel zu weit.
+        Die Kamera antwortet auf Stop nicht. Ohne expect_reply=False wartet
+        jeder Stop die volle Socket-Timeout-Zeit ab (gemessen 5,8 s).
         """
-        # Trotzdem kurz auf eine Antwort warten (300 ms) und die Verbindung
-        # regulaer schliessen: ein sofortiges RST direkt nach dem Senden
-        # scheint die Kamera dazu zu bringen, die Session zu verwerfen.
-        return self._one_shot(self.ptz_packet(-(command + 1)),
-                              expect_reply=True, timeout=0.3)
+        return self._send(self.ptz_packet(-(command + 1)), expect_reply=False)
 
     def ptz_move(self, command, duration):
-        """Start, warten, Stop - Dauer ab dem Sendebefehl gemessen.
-
-        ptz_start blockiert bis zur Antwort der Kamera (knapp ueber 1 s).
-        Wird danach noch die volle Dauer gewartet, faehrt die Kamera
-        deutlich weiter als angefordert.
-        """
+        """Start, warten, Stop. Dauer ab dem Sendebefehl gemessen."""
         t0 = time.monotonic()
-        self.ptz_start(command)
-        remaining = duration - (time.monotonic() - t0)
-        if remaining > 0:
-            time.sleep(remaining)
+        ok = self.ptz_start(command)
+        t_start = time.monotonic() - t0
+        rest = duration - t_start - BEFEHL_OFFSET_S
+        if rest > 0:
+            time.sleep(rest)
         self.ptz_stop(command)
+        t_gesamt = time.monotonic() - t0
+        LOG.info("ptz_move cmd=%d soll=%.3f s start=%.3f s rest=%.3f s gesamt=%.3f s ok=%s",
+                 command, duration, t_start, max(0.0, rest), t_gesamt, ok)
 
     def preset_packet(self, number, preset_cmd=39):
         """Preset-Paket: preset_cmd 39 = GOTO, 8 = SET, 9 = CLEAR."""
@@ -514,7 +540,16 @@ ENVELOPE = (
 )
 
 PRESETS = [
-    {"token": str(i), "name": "Preset %d" % i, "pan": 0.0, "tilt": 0.0, "zoom": 0.0}
+    {
+        "token": str(i),
+        "name": "Preset %d" % i,
+        "pan": 0.0, "tilt": 0.0, "zoom": 0.0,
+        # Nur Preset 1 (Nadir) ist als absoluter Bezugspunkt bekannt:
+        # X=0 (Pan-Nullpunkt), Y=0 (unterer Anschlag).
+        # Alle anderen Slots haben keine Koordinaten -> GotoPreset nutzt den Fallback.
+        "pan_grad": 0.0 if i == 1 else None,
+        "tilt_grad": 0.0 if i == 1 else None,
+    }
     for i in range(1, 257)
 ]
 
@@ -561,7 +596,7 @@ class CameraOnvif:
     ONVIF-Schnittstelle der Kamera durchgereicht.
     """
 
-    def __init__(self, host, port=80, user="admin", password="", profile="Profile_1", timeout=12):
+    def __init__(self, host, port=80, user="admin", password="", profile="ptz0", timeout=12):
         self.host = host
         self.port = port
         self.user = user
@@ -569,111 +604,23 @@ class CameraOnvif:
         self.profile = profile
         self.timeout = timeout
 
-    def _soap(self, body, timeout=None, endpoint="/onvif/ptz", no_reply=False):
-        """SOAP per http.client - bewusst NICHT urllib.
-
-        urllib.request respektiert HTTP_PROXY/ALL_PROXY aus der Umgebung.
-        In Containern ist das oft gesetzt und die Anfrage an die Kamera
-        laeuft dann in einen Timeout, obwohl die Kamera direkt erreichbar
-        ist. http.client geht immer direkt raus.
-        """
+    def _soap(self, body, timeout=None):
         import base64
-        import http.client
         xml = ('<?xml version="1.0" encoding="UTF-8"?>'
                '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
                '<s:Body>%s</s:Body></s:Envelope>') % body
-        auth = base64.b64encode(
-            ("%s:%s" % (self.user, self.password)).encode()).decode()
-        headers = {
-            "Content-Type": "application/soap+xml; charset=utf-8",
-            "Authorization": "Basic " + auth,
-            "Connection": "close",
-        }
-        eff_timeout = timeout or self.timeout
-        t0 = time.monotonic()
-        conn = None
+        req = urllib.request.Request(
+            "http://%s:%d/onvif/ptz" % (self.host, self.port),
+            data=xml.encode(), method="POST")
+        req.add_header("Content-Type", "application/soap+xml; charset=utf-8")
+        req.add_header("Authorization", "Basic " + base64.b64encode(
+            ("%s:%s" % (self.user, self.password)).encode()).decode())
         try:
-            if no_reply:
-                # ContinuousMove/Stop: roher Socket statt http.client.
-                # Die Kamera laesst Stop-Anfragen waehrend einer Fahrt
-                # haengen - http.client wartet dann bis zum Timeout und
-                # blockiert den ganzen Proxy. Hier wird nur gesendet.
-                import socket as _socket
-                payload = xml.encode()
-                head = ("POST %s HTTP/1.1\r\nHost: %s\r\n"
-                        "Content-Type: application/soap+xml; charset=utf-8\r\n"
-                        "Authorization: Basic %s\r\nContent-Length: %d\r\n"
-                        "Connection: close\r\n\r\n"
-                        % (endpoint, self.host, auth, len(payload)))
-                sock = None
-                try:
-                    sock = _socket.create_connection((self.host, self.port), timeout=3.0)
-                    sock.sendall(head.encode() + payload)
-                    time.sleep(0.08)
-                    LOG.debug("SOAP %s gesendet (ohne Antwort) in %.2fs",
-                              endpoint, time.monotonic() - t0)
-                    return ""
-                finally:
-                    if sock is not None:
-                        try:
-                            sock.close()
-                        except Exception:
-                            pass
-            conn = http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
-            conn.request("POST", endpoint, body=xml.encode(), headers=headers)
-            resp = conn.getresponse()
-            data = resp.read().decode("utf-8", "replace")
-            LOG.debug("SOAP %s -> %d in %.2fs", endpoint, resp.status, time.monotonic() - t0)
-            return data
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+                return r.read().decode("utf-8", "replace")
         except Exception as exc:  # noqa: BLE001
-            LOG.warning("ONVIF-Anfrage %s fehlgeschlagen nach %.1fs: %s",
-                        endpoint, time.monotonic() - t0, exc)
+            LOG.warning("ONVIF-Preset-Anfrage fehlgeschlagen: %s", exc)
             return None
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-
-    # -- Imaging (Fokus) ---------------------------------------------------
-    IMG = "http://www.onvif.org/ver20/imaging/wsdl"
-    IMG_EP = "/onvif/Imaging"          # Grossbuchstabe - die Firmware ist da eigen
-    VSRC = "VideoSourceMain"           # Token aus GetVideoSources
-
-    def imaging_settings(self):
-        return self._soap(
-            '<GetImagingSettings xmlns="%s"><VideoSourceToken>%s</VideoSourceToken>'
-            '</GetImagingSettings>' % (self.IMG, self.VSRC),
-            endpoint=self.IMG_EP)
-
-    def imaging_options(self):
-        return self._soap(
-            '<GetOptions xmlns="%s"><VideoSourceToken>%s</VideoSourceToken>'
-            '</GetOptions>' % (self.IMG, self.VSRC),
-            endpoint=self.IMG_EP)
-
-    def set_focus_mode(self, mode):
-        """mode: AUTO oder MANUAL."""
-        return self._soap(
-            '<SetImagingSettings xmlns="%s"><VideoSourceToken>%s</VideoSourceToken>'
-            '<ImagingSettings><Focus><AutoFocusMode>%s</AutoFocusMode></Focus>'
-            '</ImagingSettings></SetImagingSettings>' % (self.IMG, self.VSRC, mode),
-            endpoint=self.IMG_EP) is not None
-
-    def move_focus(self, speed):
-        """Fokus kontinuierlich fahren. speed -1..1 (positiv = fern)."""
-        return self._soap(
-            '<Move xmlns="%s"><VideoSourceToken>%s</VideoSourceToken>'
-            '<Focus><Continuous><Speed>%.2f</Speed></Continuous></Focus>'
-            '</Move>' % (self.IMG, self.VSRC, speed),
-            endpoint=self.IMG_EP) is not None
-
-    def stop_focus(self):
-        return self._soap(
-            '<Stop xmlns="%s"><VideoSourceToken>%s</VideoSourceToken>'
-            '<Focus>true</Focus></Stop>' % (self.IMG, self.VSRC),
-            endpoint=self.IMG_EP) is not None
 
     def get_presets(self):
         resp = self._soap('<GetPresets xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
@@ -688,181 +635,351 @@ class CameraOnvif:
         return out
 
     def goto_preset(self, token):
-        # Die Kamera antwortet erst, wenn sie die Position erreicht hat -
-        # bei weiter Fahrt ueber 60 s. Daher eigener, langer Timeout.
         return self._soap('<GotoPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
                           '<ProfileToken>%s</ProfileToken>'
-                          '<PresetToken>%s</PresetToken></GotoPreset>' % (self.profile, token),
-                          timeout=max(self.timeout, 90.0)) is not None
+                          '<PresetToken>%s</PresetToken></GotoPreset>' % (self.profile, token)) is not None
 
     def set_preset(self, token, name):
         return self._soap('<SetPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
                           '<ProfileToken>%s</ProfileToken>'
                           '<PresetToken>%s</PresetToken><Name>%s</Name></SetPreset>'
-                          % (self.profile, token, name),
-                          timeout=30.0) is not None
-
-    # -- Bewegung ----------------------------------------------------------
-    def continuous_move(self, pan, tilt, zoom, duration):
-        """ContinuousMove mit Timeout - die Kamera stoppt danach selbst."""
-        parts = []
-        if abs(pan) > 0.01 or abs(tilt) > 0.01:
-            parts.append('<PanTilt x="%.3f" y="%.3f" xmlns="http://www.onvif.org/ver10/schema"/>'
-                         % (pan, tilt))
-        if abs(zoom) > 0.01:
-            parts.append('<Zoom x="%.3f" xmlns="http://www.onvif.org/ver10/schema"/>' % zoom)
-        if not parts:
-            return True
-        return self._soap('<ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
-                          '<ProfileToken>%s</ProfileToken><Velocity>%s</Velocity>'
-                          '<Timeout>PT%.2fS</Timeout></ContinuousMove>'
-                          % (self.profile, "".join(parts), max(0.05, duration)),
-                          timeout=2.0) is not None
-
-    def stop(self, pan_tilt=True, zoom=True):
-        """Anhalten ueber Velocity 0.
-
-        Der ONVIF-Befehl <Stop> wird von dieser Firmware quittiert, aber
-        nicht ausgefuehrt - die Kamera dreht dann weiter. Ein
-        ContinuousMove mit Geschwindigkeit 0 stoppt sie zuverlaessig
-        (am 03.12.2026 gemessen: MAD 59 -> 1,8).
-        """
-        return self._soap('<ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">'
-                          '<ProfileToken>%s</ProfileToken>'
-                          '<Velocity><PanTilt x="0.0" y="0.0" '
-                          'xmlns="http://www.onvif.org/ver10/schema"/>'
-                          '<Zoom x="0.0" xmlns="http://www.onvif.org/ver10/schema"/>'
-                          '</Velocity><Timeout>PT0.1S</Timeout></ContinuousMove>'
-                          % self.profile,
-                          timeout=5.0) is not None
+                          % (self.profile, token, name)) is not None
 
 
 class State:
-    """Gemeinsamer Zustand fuer Status und Presets."""
+    """Kamerazustand: Position in Grad, Fahrtzeiten, Preset-Koordinaten.
 
-    def __init__(self, sdk, camera_host, onvif=None):
+    Die Kamera meldet ihre Position nicht zurueck (GetStatus liefert HTTP 400).
+    Also fuehren wir sie mit:
+
+      X = Pan,  0..360 Grad, 0 = Nadir (Preset 1), positiv = rechts (Code 24)
+      Y = Tilt, 0..105 Grad, 0 = Nadir (unterer Anschlag), positiv = hoch (Code 21)
+
+    Ist die Position bekannt, wird die Wartezeit berechnet. Ist sie unbekannt,
+    greift der Fallback.
+    """
+
+    def __init__(self, sdk, camera_host, onvif=None, state_file=None):
         self.sdk = sdk
         self.camera_host = camera_host
         self.onvif = onvif
         self.lock = threading.Lock()
-        self.pan = 0.0
-        self.tilt = 0.0
+        self.x = 0.0
+        self.y = 0.0
+        self.bekannt = False
         self.zoom = 0.0
         self.moving = False
+        self.state_file = state_file
         self.presets = {p["token"]: dict(p) for p in PRESETS}
         self._stop_timer = None
+        self._aktive_achsen = set()
+        self._lade_zustand()
 
+    # -- Persistenz -------------------------------------------------------
+    def _lade_zustand(self):
+        if not self.state_file or not os.path.exists(self.state_file):
+            return
+        try:
+            with open(self.state_file) as fh:
+                d = json.load(fh)
+            self.x = float(d.get("x", 0.0))
+            self.y = float(d.get("y", 0.0))
+            self.bekannt = bool(d.get("bekannt", False))
+            for tok, p in (d.get("presets") or {}).items():
+                if tok in self.presets:
+                    self.presets[tok].update(p)
+                else:
+                    self.presets[tok] = p
+            LOG.info("Zustand geladen: %s", self.status_text())
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("Zustand nicht lesbar: %s", exc)
+
+    def _speichere_zustand(self):
+        if not self.state_file:
+            return
+        try:
+            d = {
+                "x": round(self.x, 3), "y": round(self.y, 3),
+                "bekannt": self.bekannt,
+                "presets": {k: v for k, v in self.presets.items()
+                            if v.get("pan_grad") is not None},
+            }
+            tmp = self.state_file + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(d, fh, indent=1)
+            os.replace(tmp, self.state_file)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("Zustand nicht speicherbar: %s", exc)
+
+    def status_text(self):
+        if self.bekannt:
+            return "X=%.1f Y=%.1f (bekannt)" % (self.x, self.y)
+        return "Position unbekannt"
+
+    # -- Zeitberechnung ---------------------------------------------------
+    @staticmethod
+    def fahrtzeit(dx, dy):
+        """Dauer fuer eine ContinuousMove-Fahrt (eine Achse)."""
+        tx = abs(dx) / X_GRAD_PRO_S if dx else 0.0
+        ty = abs(dy) / Y_GRAD_PRO_S if dy else 0.0
+        if max(tx, ty) == 0:
+            return 0.0
+        return max(tx, ty) + ANLAUF_S
+
+    def goto_wartezeit(self, dx, dy):
+        """Dauer fuer GotoPreset. Ohne bekannte Distanz der Fallback."""
+        if dx is None or dy is None:
+            return GOTO_FALLBACK_S
+        return (max(abs(dx), abs(dy)) / GOTO_GRAD_PRO_S) * GOTO_RESERVE + 2.0
+
+    # -- Bewegung ---------------------------------------------------------
     def move(self, pan, tilt, zoom, duration):
-        """ContinuousMove: Start synchron (echte Fehlererkennung), Stop im Hintergrund."""
+        """ContinuousMove: Start synchron, Stop im Hintergrund, Position fortschreiben."""
         with self.lock:
+            if self.moving:
+                LOG.warning("move abgelehnt: Kamera faehrt noch")
+                return False
             self.moving = True
-            self.pan = pan
-            self.tilt = tilt
-            self.zoom = zoom
+            start_x, start_y = self.x, self.y
+            bekannt = self.bekannt
+
         duration = max(0.05, min(duration, 30.0))
         cmds = []
+        dx = dy = 0.0
         if abs(pan) > 0.01:
             cmds.append(PAN_RIGHT if pan > 0 else PAN_LEFT)
+            richtung = 1.0 if pan > 0 else -1.0
+            dx = richtung * max(0.0, X_GRAD_PRO_S * (duration - ANLAUF_S))
         if abs(tilt) > 0.01:
             cmds.append(TILT_UP if tilt > 0 else TILT_DOWN)
+            richtung = 1.0 if tilt > 0 else -1.0
+            dy = richtung * max(0.0, Y_GRAD_PRO_S * (duration - ANLAUF_S))
         if abs(zoom) > 0.01:
             cmds.append(ZOOM_IN if zoom > 0 else ZOOM_OUT)
         if not cmds:
             with self.lock:
                 self.moving = False
             return True
-        # Ueber ONVIF: kein SDK-Login mehr, damit die eine erlaubte
-        # Steuer-Session frei bleibt. continuous_move blockiert bis zur
-        # Antwort der Kamera, deshalb wird die Zeit ab dem Sendebefehl
-        # gemessen und nur der Rest gewartet.
-        if self.onvif is None:
+
+        started = False
+        for cmd in cmds:
+            if self.sdk.ptz_start(cmd):
+                started = True
+                with self.lock:
+                    self._aktive_achsen.add(cmd)
+        if not started:
             with self.lock:
                 self.moving = False
             return False
-        t0 = time.monotonic()
-        ok = self.onvif.continuous_move(pan, tilt, zoom, duration)
-        if not ok:
-            with self.lock:
-                self.moving = False
-            return False
-        remaining = duration - (time.monotonic() - t0)
 
         def stopper():
-            if remaining > 0:
-                time.sleep(remaining)
-            # Sicherheitsnetz: Timeout der Kamera greift, aber ein expliziter
-            # Stop haelt die Position exakt.
-            self.onvif.stop(True, True)
-            self._done()
+            time.sleep(duration)
+            for cmd in cmds:
+                self.sdk.ptz_stop(cmd)
+            with self.lock:
+                if bekannt:
+                    self.x = (start_x + dx) % 360.0
+                    self.y = max(0.0, min(Y_MAX, start_y + dy))
+                self.moving = False
+                self._aktive_achsen -= set(cmds)
+            self._speichere_zustand()
 
-        self._stop_timer = threading.Thread(target=stopper)
-        self._stop_timer.daemon = True
-        self._stop_timer.start()
+        t = threading.Thread(target=stopper)
+        t.daemon = True
+        with self.lock:
+            self._stop_timer = t
+        t.start()
         return True
 
     def _done(self):
         with self.lock:
             self.moving = False
 
+    # -- Absolute und relative Fahrten ------------------------------------
+    def fahre_absolut(self, ziel_x, ziel_y):
+        """Faehrt eine absolute Position an (Grad, unsere Achsen).
+
+        ONVIF AbsoluteMove kennt keine Dauer - die Kamera kann es nicht.
+        Der Proxy rechnet die Distanz in zwei ContinuousMove-Fahrten um.
+        Laeuft im Hintergrund, damit der ONVIF-Client nicht blockiert.
+        """
+        with self.lock:
+            if not self.bekannt:
+                LOG.warning("AbsoluteMove abgelehnt: Position unbekannt")
+                return False
+            if self.moving:
+                LOG.warning("AbsoluteMove abgelehnt: Kamera faehrt noch")
+                return False
+            self.moving = True
+            start_x, start_y = self.x, self.y
+
+        dx = (ziel_x - start_x + 180.0) % 360.0 - 180.0
+        dy = ziel_y - start_y
+
+        def arbeiter():
+            try:
+                if abs(dx) > 0.5:
+                    dauer = self.fahrtzeit(dx, 0)
+                    self.sdk.ptz_move(PAN_RIGHT if dx > 0 else PAN_LEFT, dauer)
+                    with self.lock:
+                        self.x = (start_x + dx) % 360.0
+                    LOG.info("AbsoluteMove Pan: %.1f Grad in %.2f s", dx, dauer)
+                if abs(dy) > 0.5:
+                    dauer = self.fahrtzeit(0, dy)
+                    self.sdk.ptz_move(TILT_UP if dy > 0 else TILT_DOWN, dauer)
+                    with self.lock:
+                        self.y = max(0.0, min(Y_MAX, start_y + dy))
+                    LOG.info("AbsoluteMove Tilt: %.1f Grad in %.2f s", dy, dauer)
+                self._speichere_zustand()
+                LOG.info("AbsoluteMove fertig: %s", self.status_text())
+            except Exception as exc:  # noqa: BLE001
+                LOG.error("AbsoluteMove fehlgeschlagen: %s", exc)
+            finally:
+                with self.lock:
+                    self.moving = False
+
+        t = threading.Thread(target=arbeiter)
+        t.daemon = True
+        t.start()
+        return True
+
+    def fahre_relativ(self, dx, dy):
+        """Relative Fahrt in Grad. Rechnet in die absolute Position um."""
+        with self.lock:
+            if not self.bekannt:
+                return False
+            ziel_x = (self.x + dx) % 360.0
+            ziel_y = max(0.0, min(Y_MAX, self.y + dy))
+        return self.fahre_absolut(ziel_x, ziel_y)
+
     def stop(self):
         with self.lock:
             self.moving = False
-            # Threads lassen sich nicht abbrechen; der Timer-Thread sendet
-            # seine Stops nach Ablauf erneut, was idempotent ist.
+            timer = self._stop_timer
             self._stop_timer = None
-        if self.onvif is not None:
-            self.onvif.stop(True, True)
+            aktive = tuple(self._aktive_achsen)
+            self._aktive_achsen = set()
+        # Die Kamera drosselt Verbindungen auf etwa eine pro Sekunde.
+        # Deshalb nur die Achsen stoppen, die wirklich fahren.
+        if not aktive:
+            LOG.info("Stop: keine aktive Fahrt, nichts zu tun")
+            return
+        for cmd in aktive:
+            self.sdk.ptz_stop(cmd)
 
     def goto_preset(self, token):
-        """Preset anfahren - bevorzugt ueber ONVIF.
+        with self.lock:
+            p = self.presets.get(str(token))
+            if not p:
+                return False
+            ziel_x = p.get("pan_grad")
+            ziel_y = p.get("tilt_grad")
+            dx = None if (ziel_x is None or not self.bekannt) else (
+                (ziel_x - self.x + 180.0) % 360.0 - 180.0)
+            dy = None if (ziel_y is None or not self.bekannt) else (ziel_y - self.y)
+            warte = self.goto_wartezeit(dx, dy)
 
-        Zwei Gruende:
-        1. Der SDK-Weg (0x00030200, cmd=39) fuehrt bei dieser Firmware dazu,
-           dass die Kamera die Session verwirft. Danach loggt der Proxy vor
-           jedem weiteren Befehl neu ein und die Aktionen laufen ins Leere.
-        2. Die Hersteller-App fahrt Presets ebenfalls ueber ONVIF an.
-        SDK bleibt als Fallback, falls kein ONVIF-Client verfuegbar ist.
+        ok = self.sdk.goto_preset(int(p["token"]))
+        if not ok:
+            return False
+        # GotoPreset blockiert bis zum Erreichen; danach steht die Position fest
+        time.sleep(warte)
+        with self.lock:
+            if ziel_x is not None and ziel_y is not None:
+                self.x = float(ziel_x) % 360.0
+                self.y = max(0.0, min(Y_MAX, float(ziel_y)))
+                self.bekannt = True
+            else:
+                self.bekannt = False
+        self._speichere_zustand()
+        LOG.info("GotoPreset %s -> %s (gewartet %.1f s)", token, self.status_text(), warte)
+        return True
+
+    def set_preset(self, token):
+        """SetPreset: Die Kamera uebernimmt die AKTUELLE Position.
+
+        Die Kamera speichert nur, wenn das Preset unmittelbar vorher angefahren
+        wurde. Dabei faehrt sie aber zur ALTEN Position des Presets - wir
+        muessen danach zur gewuenschten Position zurueckfahren, sonst wird die
+        alte Position erneut gespeichert.
+
+        Reihenfolge:
+          1. Zielposition merken (dort steht die Kamera gerade)
+          2. goto_preset(n)  -> Kamera faehrt zur alten Preset-Position
+          3. zurueck zur gemerkten Zielposition fahren
+          4. set_preset(n)   -> speichert die Zielposition
         """
         try:
             num = int(token)
         except (TypeError, ValueError):
             return False
-        if self.onvif is None:
-            LOG.error("GotoPreset %d: kein ONVIF-Client konfiguriert", num)
-            return False
-        try:
-            if self.onvif.goto_preset(str(num)):
-                return True
-            LOG.warning("ONVIF-GotoPreset %d ohne Erfolg", num)
-        except Exception as exc:
-            LOG.warning("ONVIF-GotoPreset %d fehlgeschlagen: %s", num, exc)
-        return False
 
-    def set_preset(self, token):
+        with self.lock:
+            ziel_x, ziel_y, bekannt = self.x, self.y, self.bekannt
+            alt = self.presets.get(str(num), {})
+            alt_x = alt.get("pan_grad")
+            alt_y = alt.get("tilt_grad")
+
+        # 1. Preset anfahren (Kamera-Umweg, damit sie ueberhaupt speichert)
+        LOG.info("SetPreset %d: fahre Preset zuerst an", num)
         try:
-            num = int(token)
-        except (TypeError, ValueError):
+            self.sdk.goto_preset(num)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("SetPreset %d: Anfahren fehlgeschlagen: %s", num, exc)
+        time.sleep(GOTO_ANFAHRT_S)
+
+        # 2. Zurueck zur gewuenschten Position.
+        # Die echte Position eines Presets ist NICHT bekannt (ausser Preset 1).
+        # Was im Proxy-Zustand steht, kann veraltet sein - deshalb immer ueber
+        # Nadir als bekanntem Anker fahren.
+        if bekannt:
+            LOG.info("SetPreset %d: gehe ueber Nadir zurueck zur Zielposition X=%.1f Y=%.1f",
+                     num, ziel_x, ziel_y)
+            try:
+                self.sdk.goto_preset(1)
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(GOTO_ANFAHRT_S)
+            with self.lock:
+                self.x, self.y = 0.0, 0.0
+            self._fahre_zu(ziel_x, ziel_y)
+
+        # 3. Jetzt setzen
+        ok = self.sdk.set_preset(num)
+        if not ok:
+            LOG.error("SetPreset %d: Kamera hat nicht bestaetigt", num)
             return False
+
         with self.lock:
             self.presets[str(token)] = {
                 "token": str(token), "name": "Preset %s" % token,
-                "pan": self.pan, "tilt": self.tilt, "zoom": self.zoom,
+                "pan_grad": ziel_x if bekannt else None,
+                "tilt_grad": ziel_y if bekannt else None,
+                "pan": self.x, "tilt": self.y, "zoom": self.zoom,
             }
-        LOG.info("SetPreset %d (ueberschreibt ggf. vorhandenes Preset)", num)
-        # Wichtig: ueber ONVIF speichern. Das SDK-Preset (cmd=8) wird von der
-        # Kamera zwar quittiert, aber die Position nicht uebernommen - solche
-        # Presets sind spaeter nicht anfahrbar. Ueber ONVIF gesetzte Presets
-        # funktionieren dagegen (so macht es auch die Hersteller-App).
-        if self.onvif is None:
-            LOG.error("SetPreset %d: kein ONVIF-Client konfiguriert", num)
-            return False
-        try:
-            if self.onvif.set_preset(str(num), "Preset %d" % num):
-                return True
-            LOG.warning("ONVIF-SetPreset %d ohne Erfolg", num)
-        except Exception as exc:
-            LOG.warning("ONVIF-SetPreset %d fehlgeschlagen: %s", num, exc)
-        return False
+        LOG.info("SetPreset %d gespeichert bei %s", num, self.status_text())
+        self._speichere_zustand()
+        return True
+
+    def _fahre_zu(self, ziel_x, ziel_y):
+        """Synchron zur absoluten Position fahren (blockierend)."""
+        with self.lock:
+            start_x, start_y = self.x, self.y
+        dx = (ziel_x - start_x + 180.0) % 360.0 - 180.0
+        dy = ziel_y - start_y
+        LOG.info("_fahre_zu: von X=%.1f Y=%.1f nach X=%.1f Y=%.1f  (dx=%.1f dy=%.1f)",
+                 start_x, start_y, ziel_x, ziel_y, dx, dy)
+        if abs(dx) > 0.5:
+            dauer = self.fahrtzeit(dx, 0)
+            LOG.info("_fahre_zu: Pan %.1f Grad, %.2f s", dx, dauer)
+            self.sdk.ptz_move(PAN_RIGHT if dx > 0 else PAN_LEFT, dauer)
+        if abs(dy) > 0.5:
+            dauer = self.fahrtzeit(0, dy)
+            LOG.info("_fahre_zu: Tilt %.1f Grad, %.2f s", dy, dauer)
+            self.sdk.ptz_move(TILT_UP if dy > 0 else TILT_DOWN, dauer)
+        with self.lock:
+            self.x = ziel_x % 360.0
+            self.y = max(0.0, min(Y_MAX, ziel_y))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -907,15 +1024,6 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_body()
         state = self.server.state
 
-        # Imaging hat eigene Actions (Move/Stop) - Pfad entscheidet.
-        if self.path.lower().startswith("/onvif/imaging"):
-            try:
-                self._imaging(body, state)
-            except Exception as exc:  # noqa: BLE001
-                LOG.exception("Imaging-Fehler: %s", exc)
-                self._fault("Imaging-Fehler")
-            return
-
         action = None
         m = re.search(r"<[\w.\-]*:?Body[^>]*>\s*<([\w.\-]+:)?(\w+)", body)
         if m:
@@ -945,6 +1053,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._ptz_options()
             elif action in ("ContinuousMove",):
                 self._continuous_move(body, state)
+            elif action in ("AbsoluteMove",):
+                self._absolute_move(body, state)
+            elif action in ("RelativeMove",):
+                self._relative_move(body, state)
             elif action in ("Stop",):
                 state.stop()
                 self._reply(envelope("<tptz:StopResponse/>"))
@@ -1014,85 +1126,6 @@ class Handler(BaseHTTPRequestHandler):
             self._fault(str(exc), 500)
 
     # -- device service ---------------------------------------------------
-    def _imaging(self, body, state):
-        """ONVIF-Imaging: Einstellungen lesen, Fokus fahren."""
-        m = re.search(r"<[\w.\-]*:?Body[^>]*>\s*<([\w.\-]+:)?(\w+)", body)
-        action = m.group(2) if m else None
-        LOG.debug("Imaging-Action: %s", action)
-        IMGNS = "http://www.onvif.org/ver20/imaging/wsdl"
-
-        if action == "GetServiceCapabilities":
-            self._reply(envelope(
-                '<timg:GetServiceCapabilitiesResponse xmlns:timg="%s">'
-                '<timg:Capabilities><timg:ImageStabilization>false</timg:ImageStabilization>'
-                '<timg:Presets>false</timg:Presets></timg:Capabilities>'
-                '</timg:GetServiceCapabilitiesResponse>' % IMGNS))
-            return
-
-        if action == "GetImagingSettings":
-            resp = state.onvif.imaging_settings() if state.onvif else None
-            if not resp:
-                self._fault("Kamera antwortet nicht auf Imaging")
-                return
-            inner = re.search(r"<(?:\w+:)?ImagingSettings[^>]*>.*?</(?:\w+:)?ImagingSettings>",
-                              resp, re.S)
-            payload = inner.group(0) if inner else "<timg:ImagingSettings/>"
-            payload = re.sub(r"<(?:\w+:)?ImagingSettings", "<timg:ImagingSettings", payload)
-            payload = re.sub(r"</(?:\w+:)?ImagingSettings", "</timg:ImagingSettings", payload)
-            # Kind-Elemente ohne Praefix bekommen timg
-            payload = re.sub(r"<(?!/?timg:)(/?)(\w+)", r"<\1timg:\2", payload)
-            self._reply(envelope(
-                '<timg:GetImagingSettingsResponse xmlns:timg="%s">%s'
-                '</timg:GetImagingSettingsResponse>' % (IMGNS, payload)))
-            return
-
-        if action == "SetImagingSettings":
-            mode = re.search(r"<(?:\w+:)?AutoFocusMode>(\w+)<", body)
-            if mode and state.onvif:
-                ok = state.onvif.set_focus_mode(mode.group(1))
-                LOG.info("Fokusmodus auf %s gesetzt: %s", mode.group(1), ok)
-                if not ok:
-                    self._fault("Fokusmodus konnte nicht gesetzt werden")
-                    return
-            self._reply(envelope(
-                '<timg:SetImagingSettingsResponse xmlns:timg="%s"/>' % IMGNS))
-            return
-
-        if action == "GetOptions":
-            resp = state.onvif.imaging_options() if state.onvif else None
-            inner = re.search(r"<(?:\w+:)?ImagingOptions[^>]*>.*?</(?:\w+:)?ImagingOptions>",
-                              resp or "", re.S)
-            payload = inner.group(0) if inner else "<timg:ImagingOptions/>"
-            payload = re.sub(r"<(?:\w+:)?ImagingOptions", "<timg:ImagingOptions", payload)
-            payload = re.sub(r"</(?:\w+:)?ImagingOptions", "</timg:ImagingOptions", payload)
-            payload = re.sub(r"<(?!/?timg:)(/?)(\w+)", r"<\1timg:\2", payload)
-            self._reply(envelope(
-                '<timg:GetOptionsResponse xmlns:timg="%s">%s</timg:GetOptionsResponse>'
-                % (IMGNS, payload)))
-            return
-
-        if action == "Move":
-            speed = 0.0
-            msp = re.search(r"<(?:\w+:)?Speed>([-\d.]+)<", body)
-            if msp:
-                speed = float(msp.group(1))
-            ok = state.onvif.move_focus(speed) if state.onvif else False
-            LOG.info("Fokus fahren speed=%.2f: %s", speed, ok)
-            if not ok:
-                self._fault("Fokusbefehl fehlgeschlagen")
-                return
-            self._reply(envelope('<timg:MoveResponse xmlns:timg="%s"/>' % IMGNS))
-            return
-
-        if action == "Stop":
-            ok = state.onvif.stop_focus() if state.onvif else False
-            LOG.info("Fokus stoppen: %s", ok)
-            self._reply(envelope('<timg:StopResponse xmlns:timg="%s"/>' % IMGNS))
-            return
-
-        LOG.warning("Unbekannte Imaging-Action: %s", action)
-        self._fault("Unbekannte Imaging-Action: %s" % action)
-
     def _system_date(self):
         now = datetime.now(timezone.utc)
         body = (
@@ -1255,6 +1288,44 @@ class Handler(BaseHTTPRequestHandler):
         )
         self._reply(envelope(body))
 
+    def _absolute_move(self, body, state):
+        """ONVIF AbsoluteMove -> zwei ContinuousMove-Fahrten.
+
+        ONVIF rechnet PanTilt in -1..1. Abbildung auf unsere Achsen:
+          Pan  x=-1..1   ->  X = (x * 180) mod 360   (0 = Nadir)
+          Tilt y=-1..1   ->  Y = 90 + y * 90         (0 = Nadir, 90 = Horizont)
+        """
+        pos = tag(body, "Position")
+        pt = tag(pos, "PanTilt") if pos else None
+        if not pt:
+            self._fault("AbsoluteMove ohne Position")
+            return
+        x_onvif = attr(pt, "x", 0.0)
+        y_onvif = attr(pt, "y", 0.0)
+        ziel_x = (x_onvif * 180.0) % 360.0
+        ziel_y = max(0.0, min(Y_MAX, 90.0 + y_onvif * 90.0))
+        LOG.info("AbsoluteMove: onvif(%.3f, %.3f) -> X=%.1f Y=%.1f",
+                 x_onvif, y_onvif, ziel_x, ziel_y)
+        if not state.fahre_absolut(ziel_x, ziel_y):
+            self._fault("AbsoluteMove nicht moeglich (Position unbekannt oder Kamera faehrt)", 503)
+            return
+        self._reply(envelope("<tptz:AbsoluteMoveResponse/>"))
+
+    def _relative_move(self, body, state):
+        """ONVIF RelativeMove -> Verschiebung in Grad, dann absolute Fahrt."""
+        tr = tag(body, "Translation")
+        pt = tag(tr, "PanTilt") if tr else None
+        if not pt:
+            self._fault("RelativeMove ohne Translation")
+            return
+        dx = attr(pt, "x", 0.0) * 180.0
+        dy = attr(pt, "y", 0.0) * 90.0
+        LOG.info("RelativeMove: dX=%.1f dY=%.1f Grad", dx, dy)
+        if not state.fahre_relativ(dx, dy):
+            self._fault("RelativeMove nicht moeglich", 503)
+            return
+        self._reply(envelope("<tptz:RelativeMoveResponse/>"))
+
     def _continuous_move(self, body, state):
         pt = tag(body, "PanTilt")
         if pt:
@@ -1312,23 +1383,47 @@ class Handler(BaseHTTPRequestHandler):
         self._reply(envelope(body_out))
 
     def _status(self, state):
+        """ONVIF GetStatus: liefert die mitgefuehrte Position in ONVIF-Koordinaten."""
         with state.lock:
-            pan, tilt, zoom, moving = state.pan, state.tilt, state.zoom, state.moving
+            x, y, bekannt = state.x, state.y, state.bekannt
+            moving = state.moving
+        # Rueckrechnung in ONVIF-Bereiche (-1..1)
+        pan_o = ((x + 180.0) % 360.0) / 180.0 - 1.0
+        tilt_o = (y - 90.0) / 90.0
         body = (
             "<tptz:GetStatusResponse><tptz:PTZStatus>"
-            "<tt:Position><tt:PanTilt x=\"%.4f\" y=\"%.4f\"/><tt:Zoom x=\"%.4f\"/></tt:Position>"
-            "<tt:MoveStatus><tt:PanTilt>%s</tt:PanTilt><tt:Zoom>%s</tt:Zoom></tt:MoveStatus>"
+            "<tt:Position><tt:PanTilt x=\"%.4f\" y=\"%.4f\"/><tt:Zoom x=\"0.0000\"/></tt:Position>"
+            "<tt:MoveStatus><tt:PanTilt>%s</tt:PanTilt><tt:Zoom>IDLE</tt:Zoom></tt:MoveStatus>"
             "<tt:UtcTime>%s</tt:UtcTime></tt:PTZStatus></tptz:GetStatusResponse>"
-        ) % (pan, tilt, zoom,
-             "MOVING" if moving else "IDLE",
+        ) % (pan_o, tilt_o,
              "MOVING" if moving else "IDLE",
              datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        if not bekannt:
+            LOG.debug("GetStatus: Position unbekannt, liefere 0/0")
         self._reply(envelope(body))
 
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+
+def _install_signal_handlers(sdk):
+    """Bei SIGTERM/SIGINT die Session freigeben, damit keine belegt bleibt."""
+    import signal
+
+    def handler(signum, frame):
+        LOG.info("Signal %d: gebe Session frei und beende", signum)
+        try:
+            if sdk._logged_in:
+                sdk._one_shot(sdk._logout_packet(), timeout=3.0)
+                sdk._logged_in = False
+        except Exception:  # noqa: BLE001
+            pass
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, handler)
+    signal.signal(signal.SIGINT, handler)
 
 
 def main():
@@ -1343,9 +1438,10 @@ def main():
     ap.add_argument("--listen", default="0.0.0.0", help="Listen-Adresse")
     ap.add_argument("--port", type=int, default=8002, help="Listen-Port")
     ap.add_argument("--advertise", default=None, help="Adresse, die im ONVIF-XAddr steht")
-    ap.add_argument("--min-interval", type=float, default=1.0,
-                    help="Mindestabstand zwischen Befehlen in Sekunden (Default 3.0)")
-    ap.add_argument("--idle-logout", type=float, default=60.0,
+    ap.add_argument("--min-interval", type=float, default=MIN_INTERVALL_S,
+                    help="Mindestabstand zwischen Befehlen in Sekunden (Default %.2f)"
+                         % MIN_INTERVALL_S)
+    ap.add_argument("--idle-logout", type=float, default=10.0,
                     help="Sekunden Inaktivitaet bis die Session per Logout freigegeben wird (0 = nie)")
     ap.add_argument("--heartbeat", type=float, default=0.0,
                     help="Periodischer Keepalive in Sekunden (0 = nur einmal nach Login)")
@@ -1369,19 +1465,15 @@ def main():
     sdk = SdkClient(args.cam, 8000, None, args.min_interval, args.heartbeat,
                     args.timeout, args.retry, args.login2_file, args.login2_packet,
                     args.idle_logout)
-    # Kein SDK-Login mehr: Die Kamera erlaubt nur EINE Steuer-Session. Haelt
-    # der Proxy sie ueber Port 8000, blockiert sie die ONVIF-Aufrufe (die
-    # Kamera antwortet dann gar nicht und alles laeuft in Timeouts).
-    LOG.info("SDK-Login uebersprungen - Steuerung laeuft komplett ueber ONVIF")
+    _install_signal_handlers(sdk)
+    if not sdk.login():
+        LOG.error("Login fehlgeschlagen - Proxy startet trotzdem, Befehle schlagen fehl")
 
     advertise = args.advertise or "%s:%d" % (args.listen if args.listen != "0.0.0.0" else "127.0.0.1", args.port)
     server = Server((args.listen, args.port), Handler)
-    # ONVIF-Client fuer Presets und Imaging. Die Kamera braucht fuer
-    # Imaging-Anfragen deutlich laenger als fuer PTZ, daher eigener Timeout.
-    onvif = CameraOnvif(args.cam, port=80, user=args.cam_user,
-                        password=args.cam_password, profile="Profile_1",
-                        timeout=max(15.0, args.timeout))
-    server.state = State(sdk, args.cam, onvif)
+    server.state = State(sdk, args.cam,
+                         state_file=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                 'kamera_state.json'))
     server.advertise = advertise
     server.camera_host = args.cam
     server.stream_path = args.stream_path
